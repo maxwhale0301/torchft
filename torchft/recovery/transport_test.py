@@ -13,6 +13,7 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
+from torch.distributed.tensor import DTensor, Shard
 from torchft.recovery import DataPosition, RecoveryState, RestartRequiredError
 from torchft.recovery.budget import RecoveryBudget
 from torchft.recovery.protocols import SnapshotMetadata
@@ -108,6 +109,29 @@ def test_recovery_refuses_wrong_identity_layout_or_corrupt_payload(channel, faul
         transport.receive_state(0, expected, incoming, budget)
     if fault != "payload":
         assert target.tolist() == [-1] * 4
+
+
+def test_equal_shape_on_wrong_mesh_coordinate_is_not_a_recovery_target(channel):
+    transport, _ = channel
+
+    def shard(local, coordinate):
+        tensor = MagicMock(spec=DTensor)
+        tensor.to_local.return_value = local
+        tensor.shape = torch.Size([16])
+        tensor.placements = (Shard(0), Shard(0))
+        tensor.device_mesh.shape = (2, 2)
+        tensor.device_mesh.mesh_dim_names = ("dp_shard", "tp")
+        tensor.device_mesh.get_coordinate.return_value = coordinate
+        return state(tensor)
+
+    target = torch.full((4,), -1)
+    budget = RecoveryBudget()
+    transport.send_state([1], META, shard(torch.arange(4), [0, 1]), budget)
+    with pytest.raises(ValueError, match="layout"):
+        transport.receive_state(0, META, shard(target, [1, 0]), budget)
+    assert target.tolist() == [-1] * 4
+    with pytest.raises(ValueError, match="outside recovery shard mesh"):
+        _shards(shard(target, None), CPU)
 
 
 def test_reject_partially_overlapping_and_noncontiguous_targets():

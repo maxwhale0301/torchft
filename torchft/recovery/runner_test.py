@@ -23,6 +23,7 @@ from torchft.recovery import (
     CommittedStateBundle,
     DataPosition,
     DirtyStateError,
+    FailureKind,
     ManagerEx,
     RecoveryState,
     RestartRequiredError,
@@ -226,6 +227,11 @@ def run_one(s):
 def test_pre_failure_replays_local_data_without_skipping_lr(ranks, dirty):
     target = ranks[-1]
     compute = target.compute
+    # 设备判定本次通信可重用，不能抹掉适配器显式报告的持久状态污染。
+    target.manager.backend.classify_error = lambda error: (
+        FailureKind.DEVICE_ERROR,
+        False,
+    )
 
     def fail_once():
         compute()
@@ -249,6 +255,41 @@ def test_pre_failure_replays_local_data_without_skipping_lr(ranks, dirty):
         assert s.manager.backend.stops == 1
         assert s.weight.tolist() == [s.rank + 2] * 4
         assert s.storage[[0, -1]].tolist() == [s.group + 10] * 2
+
+
+def test_replica_names_sort_in_numeric_rank_order():
+    from torchft.recovery.manager_ex import _replica_name
+
+    names = [_replica_name(i, 101) + ":unique" for i in range(101)]
+    assert [int(name.split(":")[0][5:]) for name in sorted(names)] == list(range(101))
+
+
+@pytest.mark.parametrize("ranks", [3, 4], indirect=True)
+def test_initial_fanout_and_multiple_partial_writes(ranks):
+    for s in ranks:
+        s.manager._init_sync = True
+        s.weight.fill_(100 * s.group + s.rank)
+
+    def train(s):
+        def update():
+            assert s.weight.tolist() == [s.rank] * 4
+            if s.group in (1, 2) and s.rank == 0:
+                s.moment.fill_(-1)
+                raise RuntimeError("partial write")
+            s.update()
+
+        s.runner.run_step(0, s.compute, update, s.logs.append)
+        run_one(s)
+        s.manager.prepare_next_step()
+
+    run_all(ranks, train)
+    for s in ranks:
+        assert s.healed == ([0] if s.group else []) + ([1] if s.group in (1, 2) else [])
+        assert s.weight.tolist() == [s.rank + 2] * 4
+        assert s.moment.tolist() == [4, 4]
+        assert s.lr_step == s.cursor == 2
+        assert s.manager.batches_committed() == len(ranks)
+        assert s.logs == [1, 2]
 
 
 def test_partial_optimizer_write_heals_whole_group_and_retains_local_data(ranks):

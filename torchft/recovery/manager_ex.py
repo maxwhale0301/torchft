@@ -43,6 +43,11 @@ from .transport import RecoveryTransport
 logger = logging.getLogger(__name__)
 
 
+def _replica_name(index: int, count: int) -> str:
+    # Lighthouse 和 Manager 均按字符串排序。跨过十组时仍须与数据及设备 rank 一致。
+    return f"step_{index:0{len(str(count - 1))}d}"
+
+
 class ManagerEx(Manager):
     """一次作业代次绑定一个 Lighthouse。框架在加载磁盘状态后才冻结基线。"""
 
@@ -67,8 +72,8 @@ class ManagerEx(Manager):
         check_protocol(backend, TransportRecoveryBackend)
         if not run_id.strip() or incarnation_id < 0 or not 0 <= max_consecutive <= 3:
             raise ValueError("invalid run_id, incarnation_id or retry limit")
-        if min_replica_size not in (1, 2) or not 0 <= replica_index < min_replica_size:
-            raise ValueError("L0 requires one or two fixed synchronous replicas")
+        if not 0 <= replica_index < min_replica_size:
+            raise ValueError("L0 replica index must belong to the synchronous job")
         self.backend = backend
         self.run_id = run_id
         self.incarnation_id = incarnation_id
@@ -102,7 +107,7 @@ class ManagerEx(Manager):
             use_async_quorum=False,
             min_replica_size=min_replica_size,
             init_sync=init_sync,
-            replica_id=f"step_{replica_index}",
+            replica_id=_replica_name(replica_index, min_replica_size),
             checkpoint_transport=self._transport,
             **kwargs,
         )
@@ -257,7 +262,10 @@ class ManagerEx(Manager):
             or q.replica_world_size != self._min_replica_size
             or q.replica_rank != self.replica_index
             or [s.split(":")[0] for s in q.replica_ids]
-            != [f"step_{i}" for i in range(self._min_replica_size)]
+            != [
+                _replica_name(i, self._min_replica_size)
+                for i in range(self._min_replica_size)
+            ]
             or (self._members and q.replica_ids != self._members)
             or len(q.reconfigure_handles) != self._min_replica_size
             or len(set(q.reconfigure_handles)) != self._min_replica_size
@@ -601,7 +609,9 @@ class ManagerEx(Manager):
             ctx.step,
             ctx.attempt_epoch,
             "post" if post else "pre",
-            dirty or (ctx.optimizer_started and not ctx.optimizer_finished),
+            dirty
+            or isinstance(error, DirtyStateError)
+            or (ctx.optimizer_started and not ctx.optimizer_finished),
             not self.backend.is_device_healthy(),
             self.backend.is_device_recoverable(),
             error,

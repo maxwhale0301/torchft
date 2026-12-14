@@ -165,7 +165,7 @@ impl CommitStore {
         if m.protocol_version != "1"
             || !m.supports_commit_certificate
             || m.replicas != count
-            || !(1..=2).contains(&count)
+            || count == 0
             || m.run_id.is_empty()
             || m.incarnation_id < 0
             || p.replica_id.is_empty()
@@ -756,6 +756,28 @@ mod tests {
             vote_commit: yes,
             ..Default::default()
         }
+    }
+
+    #[tokio::test]
+    async fn all_members_must_vote_for_larger_synchronous_jobs() {
+        let mut store = CommitStore::default();
+        let count = 12;
+        let mut arrival = None;
+        for index in (0..count).rev() {
+            let name = format!("step_{index:02}");
+            let mut p = replica(&name, 0, 0, "baseline", false);
+            p.recovery.as_mut().unwrap().replicas = count;
+            arrival = Some(store.join(p, count, TIMEOUT).unwrap());
+        }
+        let key = receive(arrival.unwrap()).await.unwrap().attempt.unwrap();
+        for index in 0..count {
+            assert!(!store.lookup(&key).vote_closed);
+            let name = format!("step_{index:02}");
+            let _ = store.vote(&vote(&key, &name, true), TIMEOUT).unwrap();
+        }
+        let cert = store.lookup(&key).certificate.unwrap();
+        assert_eq!(cert.member_set.len(), count as usize);
+        assert_eq!(cert.member_set[10], "step_10");
     }
 
     #[tokio::test]

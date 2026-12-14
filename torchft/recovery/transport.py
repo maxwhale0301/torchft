@@ -45,10 +45,14 @@ def _shards(state: RecoveryState, device: torch.device) -> tuple:
         placement = None
         local = leaf
         if isinstance(leaf, DTensor):
+            coordinate = leaf.device_mesh.get_coordinate()
+            if coordinate is None:
+                raise ValueError(f"rank outside recovery shard mesh {path}")
             placement = (
                 leaf.shape,
                 leaf.device_mesh.shape,
                 leaf.device_mesh.mesh_dim_names,
+                tuple(coordinate),
                 leaf.placements,
             )
             local = leaf.to_local()

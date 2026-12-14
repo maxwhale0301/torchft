@@ -2,7 +2,7 @@
 
 2026-12-14，Codex。
 
-`torchft.recovery` 是可选入口，适用于进程仍存活、成员固定、各组分片相同的 1 或 2 个同步副本。普通 `torchft.Manager` 仍沿用原流程。请从同一份源码构建 Python wheel、PyO3 扩展和 Lighthouse，参见[源码安装](../../README.md#installing-from-source)。每次独立启动使用新的 run ID 或 incarnation ID。Lighthouse 只保存本次进程内的证书，丢失控制面时需要整组重启。
+`torchft.recovery` 是可选入口，适用于进程仍存活、成员固定、各组分片相同的同步副本。副本数可取任意正整数。Lighthouse 的 `min_replicas` 和各 Manager 的 `min_replica_size` 都取本次作业的副本总数。单副本没有外部恢复源。普通 `torchft.Manager` 仍沿用原流程。请从同一份源码构建 Python wheel、PyO3 扩展和 Lighthouse，参见[源码安装](../../README.md#installing-from-source)。每次独立启动使用新的 run ID 或 incarnation ID。Lighthouse 只保存本次进程内的证书，丢失控制面时需要整组重启。
 
 ## 接入
 
@@ -12,7 +12,7 @@
 from torchft.recovery import ManagerEx, StepRecoveryRunner
 
 
-def connect(pg, backend, device, run_id, incarnation_id, replica_index, make_adapter):
+def connect(pg, backend, device, run_id, incarnation_id, replica_index, replicas, make_adapter):
     manager = ManagerEx(
         pg,
         backend=backend,
@@ -20,7 +20,7 @@ def connect(pg, backend, device, run_id, incarnation_id, replica_index, make_ada
         run_id=run_id,
         incarnation_id=incarnation_id,
         replica_index=replica_index,
-        min_replica_size=2,
+        min_replica_size=replicas,
     )
     return manager, StepRecoveryRunner(manager, make_adapter(manager))
 
