@@ -246,9 +246,11 @@ class _TimeoutManager:
             self._register_callback, loop, callback, timeout, handle
         )
 
-        yield
-
-        handle.cancel()
+        try:
+            yield
+        finally:
+            # 异常退出同样需要注销，防止计时器误伤下一次通信。
+            handle.cancel()
 
     def _clear_del_queue(self) -> int:
         """

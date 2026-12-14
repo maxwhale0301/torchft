@@ -31,6 +31,7 @@ use tonic::transport::Server;
 use tonic::transport::server::TcpIncoming;
 
 use crate::net::connect;
+use crate::recovery;
 use crate::timeout::try_parse_grpc_timeout;
 use crate::torchftpb::CheckpointMetadataRequest;
 use crate::torchftpb::CheckpointMetadataResponse;
@@ -49,6 +50,9 @@ use crate::torchftpb::lighthouse_service_client::LighthouseServiceClient;
 use crate::torchftpb::manager_service_client::ManagerServiceClient;
 use crate::torchftpb::manager_service_server::ManagerService;
 use crate::torchftpb::manager_service_server::ManagerServiceServer;
+use crate::torchftpb::{
+    AuthorizeCommitRequest, CommitDecision, GroupResult, GroupStatus, StepIdentity,
+};
 
 // The replica_id string is of the form {replica_name}:{uuid} or just {uuid} (see torchft/manager.py)
 // We can parse the replica_id if it exists, otherwise we just use the uuid
@@ -78,6 +82,7 @@ struct ManagerState {
 }
 
 pub struct Manager {
+    recovery: Mutex<recovery::GroupState>,
     replica_id: String,
     hostname: String,
     store_address: String,
@@ -136,6 +141,7 @@ impl Manager {
         let client = lighthouse_client_new(lighthouse_addr.clone(), connect_timeout).await?;
 
         Ok(Arc::new(Self {
+            recovery: Mutex::new(recovery::GroupState::default()),
             replica_id,
             lighthouse_addr,
             connect_timeout,
@@ -305,6 +311,34 @@ impl Manager {
         }
     }
 
+    async fn step_client(&self) -> LighthouseServiceClient<Channel> {
+        self.state.lock().await.lighthouse_client.clone()
+    }
+
+    async fn submit_vote(
+        &self,
+        mut vote: AuthorizeCommitRequest,
+        timeout: Duration,
+    ) -> Result<CommitDecision, Status> {
+        let (rx, submit) = self.recovery.lock().await.vote(&vote, self.world_size)?;
+        if submit {
+            let key = vote.attempt.clone();
+            vote.group_id = self.replica_id.clone();
+            let mut request = Request::new(vote);
+            request.set_timeout(timeout);
+            let result = self
+                .step_client()
+                .await
+                .authorize_commit(request)
+                .await
+                .map(Response::into_inner);
+            self.recovery.lock().await.voted(&key, result.clone());
+            // 上次投票 RPC 可能已超时。否决请求必须返回最新的权威结果。
+            return result;
+        }
+        recovery::receive(rx).await
+    }
+
     async fn create_lighthouse_client(&self) -> Result<(), Status> {
         // Reset the client since the lighthouse server might have failed
         // If this also fails, consider increasing `connect_timeout`.
@@ -329,6 +363,109 @@ impl Manager {
 
 #[tonic::async_trait]
 impl ManagerService for Arc<Manager> {
+    async fn recovery_quorum(
+        &self,
+        request: Request<ManagerQuorumRequest>,
+    ) -> Result<Response<ManagerQuorumResponse>, Status> {
+        let timeout = recovery::timeout(&request)?;
+        let rank = request.get_ref().group_rank;
+        let (rx, arrival) = self
+            .recovery
+            .lock()
+            .await
+            .join(request.into_inner(), self.world_size)?;
+        if let Some(mut member) = arrival {
+            member.replica_id = self.replica_id.clone();
+            member.address = self.address();
+            member.store_address = self.store_address.clone();
+            let mut request = Request::new(LighthouseQuorumRequest {
+                requester: Some(member),
+            });
+            request.set_timeout(timeout);
+            let result = self
+                .step_client()
+                .await
+                .recovery_quorum(request)
+                .await
+                .and_then(|r| {
+                    r.into_inner()
+                        .quorum
+                        .ok_or_else(|| Status::failed_precondition("missing step quorum"))
+                });
+            self.recovery.lock().await.joined(result);
+        }
+        let quorum = recovery::receive(rx).await?;
+        Ok(Response::new(compute_quorum_results(
+            &self.replica_id,
+            rank,
+            &quorum,
+            false,
+        )?))
+    }
+
+    async fn authorize_commit(
+        &self,
+        request: Request<AuthorizeCommitRequest>,
+    ) -> Result<Response<CommitDecision>, Status> {
+        let timeout = recovery::timeout(&request)?;
+        Ok(Response::new(
+            self.submit_vote(request.into_inner(), timeout).await?,
+        ))
+    }
+
+    async fn get_commit_certificate(
+        &self,
+        request: Request<StepIdentity>,
+    ) -> Result<Response<CommitDecision>, Status> {
+        self.step_client()
+            .await
+            .get_commit_certificate(request)
+            .await
+    }
+
+    async fn watch_abort(
+        &self,
+        request: Request<StepIdentity>,
+    ) -> Result<Response<CommitDecision>, Status> {
+        self.step_client().await.watch_abort(request).await
+    }
+
+    async fn report_error(
+        &self,
+        request: Request<AuthorizeCommitRequest>,
+    ) -> Result<Response<CommitDecision>, Status> {
+        let timeout = recovery::timeout(&request)?;
+        let mut vote = request.into_inner();
+        vote.vote_commit = false;
+        Ok(Response::new(self.submit_vote(vote, timeout).await?))
+    }
+
+    async fn sync_group_failure(
+        &self,
+        request: Request<GroupStatus>,
+    ) -> Result<Response<GroupResult>, Status> {
+        let timeout = recovery::timeout(&request)?;
+        let (rx, done) = self
+            .recovery
+            .lock()
+            .await
+            .sync(request.into_inner(), self.world_size)?;
+        if let Some(mut ack) = done {
+            let key = ack.attempt.clone();
+            ack.group_id = self.replica_id.clone();
+            let mut request = Request::new(ack);
+            request.set_timeout(timeout);
+            let result = self
+                .step_client()
+                .await
+                .report_recovery_done(request)
+                .await
+                .map(|_| ());
+            self.recovery.lock().await.recovered(&key, result);
+        }
+        Ok(Response::new(recovery::receive(rx).await?))
+    }
+
     async fn quorum(
         &self,
         request: Request<ManagerQuorumRequest>,
@@ -370,6 +507,7 @@ impl ManagerService for Arc<Manager> {
                 data: String::new(),
                 commit_failures: req.commit_failures,
                 reconfigure_handles: vec![req.reconfigure_handle.clone()],
+                recovery: None,
             };
             // TODO check step
             state.participants.insert(group_rank, member.clone());
@@ -552,7 +690,10 @@ fn compute_quorum_results(
         .iter()
         .enumerate()
         .filter_map(|(i, p)| {
-            if p.step != max_step || force_recover && primary.replica_id != p.replica_id {
+            if p.step != max_step
+                || p.recovery.as_ref().is_some_and(|m| m.dirty)
+                || force_recover && primary.replica_id != p.replica_id
+            {
                 Some(i)
             } else {
                 None
@@ -565,8 +706,17 @@ fn compute_quorum_results(
     let up_to_date_ranks: Vec<usize> = participants
         .iter()
         .enumerate()
-        .filter_map(|(i, _p)| {
-            if !all_recover_dst_replica_ranks_set.contains(&i) {
+        .filter_map(|(i, p)| {
+            let ready = p.recovery.as_ref().is_none_or(|m| {
+                m.source_ready
+                    && !m.dirty
+                    && quorum.commit_certificate.as_ref().is_none_or(|c| {
+                        c.commit_id == m.commit_id
+                            && c.target_step == p.step
+                            && c.member_set.contains(&p.replica_id)
+                    })
+            });
+            if ready && !all_recover_dst_replica_ranks_set.contains(&i) {
                 Some(i)
             } else {
                 None
@@ -574,6 +724,9 @@ fn compute_quorum_results(
         })
         .collect();
 
+    if up_to_date_ranks.is_empty() {
+        return Err(Status::failed_precondition("no eligible recovery source"));
+    }
     // This is a map of rank to the ranks that are recovering from that node.
     let mut recovery_assignments: HashMap<usize, Vec<i64>> = HashMap::new();
     // The rank of the node that this rank is recovering from.
@@ -610,6 +763,10 @@ fn compute_quorum_results(
     };
 
     Ok(ManagerQuorumResponse {
+        attempt: quorum.attempt.clone(),
+        commit_certificate: quorum.commit_certificate.clone(),
+        recovery_required: quorum.recovery_required,
+        elapsed_ms: quorum.elapsed_ms,
         quorum_id: quorum.quorum_id,
         // address is used for looking up the checkpoint server address.
         recover_src_manager_address,
@@ -755,6 +912,7 @@ mod tests {
             init_sync: true,
             commit_failures: 3,
             reconfigure_handle: "handle".to_string(),
+            recovery: None,
         });
         request.set_timeout(Duration::from_secs(10));
         let resp = client.quorum(request).await?.into_inner();
@@ -820,6 +978,7 @@ mod tests {
                     init_sync: true,
                     commit_failures: 0,
                     reconfigure_handle: String::new(),
+                    recovery: None,
                 });
                 request.set_timeout(Duration::from_secs(10));
 
@@ -914,6 +1073,7 @@ mod tests {
                     data: String::new(),
                     commit_failures: 0,
                     reconfigure_handles: vec![],
+                    recovery: None,
                 },
                 QuorumMember {
                     replica_id: "replica_1".to_string(),
@@ -925,9 +1085,11 @@ mod tests {
                     data: String::new(),
                     commit_failures: 0,
                     reconfigure_handles: vec![],
+                    recovery: None,
                 },
             ],
             created: None,
+            ..Default::default()
         };
 
         // rank 0
@@ -970,6 +1132,7 @@ mod tests {
                     data: String::new(),
                     commit_failures: 0,
                     reconfigure_handles: vec![],
+                    recovery: None,
                 },
                 QuorumMember {
                     replica_id: "replica_1".to_string(),
@@ -981,6 +1144,7 @@ mod tests {
                     data: String::new(),
                     commit_failures: 0,
                     reconfigure_handles: vec![],
+                    recovery: None,
                 },
                 QuorumMember {
                     replica_id: "replica_2".to_string(),
@@ -992,6 +1156,7 @@ mod tests {
                     data: String::new(),
                     commit_failures: 0,
                     reconfigure_handles: vec![],
+                    recovery: None,
                 },
                 QuorumMember {
                     replica_id: "replica_3".to_string(),
@@ -1003,6 +1168,7 @@ mod tests {
                     data: String::new(),
                     commit_failures: 0,
                     reconfigure_handles: vec![],
+                    recovery: None,
                 },
                 QuorumMember {
                     replica_id: "replica_4".to_string(),
@@ -1014,9 +1180,11 @@ mod tests {
                     data: String::new(),
                     commit_failures: 0,
                     reconfigure_handles: vec![],
+                    recovery: None,
                 },
             ],
             created: None,
+            ..Default::default()
         };
 
         // rank 0
@@ -1067,6 +1235,7 @@ mod tests {
                     data: String::new(),
                     commit_failures: 0,
                     reconfigure_handles: vec![],
+                    recovery: None,
                 },
                 QuorumMember {
                     replica_id: "replica_1".to_string(),
@@ -1078,9 +1247,11 @@ mod tests {
                     data: String::new(),
                     commit_failures: 0,
                     reconfigure_handles: vec![],
+                    recovery: None,
                 },
             ],
             created: None,
+            ..Default::default()
         };
 
         // baseline w/ init_sync=true
@@ -1117,6 +1288,7 @@ mod tests {
                     data: String::new(),
                     commit_failures: 0,
                     reconfigure_handles: vec![],
+                    recovery: None,
                 },
                 QuorumMember {
                     replica_id: "replica_1".to_string(),
@@ -1128,14 +1300,47 @@ mod tests {
                     data: String::new(),
                     commit_failures: 2,
                     reconfigure_handles: vec![],
+                    recovery: None,
                 },
             ],
             created: None,
+            ..Default::default()
         };
 
         let results = compute_quorum_results("replica_0", 0, &quorum, true)?;
         assert_eq!(results.commit_failures, 2);
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn same_step_dirty_group_receives_from_published_peer() -> Result<()> {
+        let member = |id: &str, dirty| QuorumMember {
+            replica_id: id.to_string(),
+            step: 6,
+            world_size: 1,
+            recovery: Some(crate::torchftpb::RecoveryMember {
+                dirty,
+                source_ready: !dirty,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut quorum = Quorum {
+            participants: vec![member("b", true), member("a", false)],
+            ..Default::default()
+        };
+        let a = compute_quorum_results("a", 0, &quorum, false)?;
+        let b = compute_quorum_results("b", 0, &quorum, false)?;
+        assert_eq!(a.recover_dst_replica_ranks, [1]);
+        assert_eq!(b.recover_src_replica_rank, Some(0));
+        assert!(b.heal && !a.heal);
+        quorum.participants[1]
+            .recovery
+            .as_mut()
+            .unwrap()
+            .source_ready = false;
+        assert!(compute_quorum_results("b", 0, &quorum, false).is_err());
         Ok(())
     }
 
@@ -1154,6 +1359,7 @@ mod tests {
                 seconds: 10,
                 nanos: 0,
             }),
+            ..Default::default()
         };
 
         let results = compute_quorum_results("replica_1", 1, &quorum, true)?;
@@ -1203,6 +1409,7 @@ mod tests {
                     participants: vec![requester],
                     quorum_id: 1,
                     created: None,
+                    ..Default::default()
                 }),
             }))
         }
@@ -1264,6 +1471,7 @@ mod tests {
             init_sync: true,
             commit_failures: 3,
             reconfigure_handle: String::new(),
+            recovery: None,
         });
         request.set_timeout(Duration::from_secs(3));
         let resp = client.quorum(request).await?.into_inner();

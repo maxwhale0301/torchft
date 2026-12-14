@@ -187,6 +187,7 @@ class PGTransport(CheckpointTransport[T]):
         gpu_resident_recv: opt in to keeping non-live received tensors on the
             device. The default is to offload them to CPU so the peak GPU
             footprint stays bounded by roughly two chunks.
+        remaining_timeout: optional shared budget, checked before each wait.
     """
 
     def __init__(
@@ -198,6 +199,7 @@ class PGTransport(CheckpointTransport[T]):
         *,
         chunked_live_recv: bool = False,
         gpu_resident_recv: bool = False,
+        remaining_timeout: Optional[Callable[[], timedelta]] = None,
     ) -> None:
         self._work: list[Work] = []
         self._pg = pg
@@ -206,6 +208,13 @@ class PGTransport(CheckpointTransport[T]):
         self._state_dict = state_dict
         self._chunked_live_recv = chunked_live_recv
         self._gpu_resident_recv = gpu_resident_recv
+        self._remaining_timeout = remaining_timeout
+
+    def _wait(self, work: Work, timeout: timedelta) -> None:
+        if self._remaining_timeout is not None:
+            timeout = min(timeout, self._remaining_timeout())
+        if work.wait(timeout) is False:
+            raise TimeoutError("checkpoint transfer did not complete")
 
     def metadata(self) -> str:
         return "<n/a>"
@@ -259,11 +268,11 @@ class PGTransport(CheckpointTransport[T]):
                 # can free the memory to avoid OOMs
                 if original_device == torch.device("cpu"):
                     for w in work:
-                        w.wait(wait_timeout)
+                        self._wait(w, wait_timeout)
                     work = []
 
             for w in work:
-                w.wait(wait_timeout)
+                self._wait(w, wait_timeout)
 
     @staticmethod
     def _validate_live_leaves(
@@ -310,10 +319,12 @@ class PGTransport(CheckpointTransport[T]):
     def _finish_non_live(
         self, base: torch.Tensor, is_dt: bool, spec: Optional[_DTensorSpec]
     ) -> object:
-        if self._gpu_resident_recv:
-            return DTensor(base, spec, requires_grad=False) if is_dt else base
-        cpu_base = base.cpu()
-        return DTensor(cpu_base, spec, requires_grad=False) if is_dt else cpu_base
+        value = base if self._gpu_resident_recv else base.cpu()
+        if not is_dt:
+            return value
+        if spec is None:
+            raise ValueError("missing DTensor specification")
+        return DTensor(value, spec, requires_grad=False)
 
     def _recv_inplace(
         self,
@@ -336,8 +347,7 @@ class PGTransport(CheckpointTransport[T]):
         fresh_works: list[
             tuple[Work, int, torch.Tensor, _TensorMeta, bool, Optional[_DTensorSpec]]
         ] = []
-        seq = 0
-        for pos, m, is_dt, spec in tensor_metas:
+        for seq, (pos, m, is_dt, spec) in enumerate(tensor_metas):
             target = live_leaves.get(meta.paths[pos])
             local = target.to_local() if isinstance(target, DTensor) else target
             if (
@@ -363,13 +373,11 @@ class PGTransport(CheckpointTransport[T]):
                         spec,
                     )
                 )
-            seq += 1
-
         for w, pos, target in inplace_works:
-            w.wait(timeout)
+            self._wait(w, timeout)
             results[pos] = target
         for w, pos, t, m, is_dt, spec in fresh_works:
-            w.wait(timeout)
+            self._wait(w, timeout)
             base = torch.as_strided(
                 t.view(m.dtype),
                 size=m.shape,
@@ -391,7 +399,7 @@ class PGTransport(CheckpointTransport[T]):
         timeout: timedelta,
     ) -> None:
         for w in works:
-            w.wait(timeout)
+            self._wait(w, timeout)
         for (pos, m, is_dt, spec), t in zip(chunk, bufs, strict=True):
             base = torch.as_strided(
                 t.view(m.dtype),
@@ -449,7 +457,7 @@ class PGTransport(CheckpointTransport[T]):
         for chunk in chunks:
             bufs: list[torch.Tensor] = []
             works: list[Work] = []
-            for pos, m, is_dt, spec in chunk:
+            for _, m, _, _ in chunk:
                 t = torch.empty(m.nbytes, dtype=torch.uint8, device=self._device)
                 bufs.append(t)
                 works.append(self._pg.recv([t], src_rank, tag=3 + seq))
@@ -502,13 +510,13 @@ class PGTransport(CheckpointTransport[T]):
         )
 
         len_t = torch.zeros(1, dtype=torch.int64, device=self._device)
-        self._pg.recv([len_t], src_rank, tag=1).wait(wait_timeout)
+        self._wait(self._pg.recv([len_t], src_rank, tag=1), wait_timeout)
         length = cast(int, len_t.item())
 
         assert length > 0, f"invalid metadata length {length=}"
 
         buf = torch.empty(length, dtype=torch.uint8, device=self._device)
-        self._pg.recv([buf], src_rank, tag=2).wait(wait_timeout)
+        self._wait(self._pg.recv([buf], src_rank, tag=2), wait_timeout)
 
         meta: _StateDictMeta = pickle.loads(buf.cpu().numpy().tobytes())
         assert meta.step == step

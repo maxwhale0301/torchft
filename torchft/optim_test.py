@@ -5,7 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 from unittest import TestCase
-from unittest.mock import create_autospec, MagicMock
+from unittest.mock import create_autospec
 
 import torch
 from torch.nn import Linear
@@ -15,6 +15,15 @@ from torchft.optim import OptimizerWrapper
 
 
 class TestOptim(TestCase):
+    def test_explicit_runner_owns_quorum(self) -> None:
+        manager = create_autospec(Manager)
+        manager.auto_begin_step = False
+        model = Linear(2, 1)
+        model(torch.ones(2)).sum().backward()
+        OptimizerWrapper(manager, AdamW(model.parameters())).zero_grad()
+        manager.start_quorum.assert_not_called()
+        self.assertIsNone(model.weight.grad)
+
     def test_optimizer_wrapper(self) -> None:
         manager = create_autospec(Manager)
 

@@ -16,6 +16,7 @@ prost = "0.13.3"
 prost-types = "0.13.3"
 pyo3 = {version = "0.30", features = ["extension-module"]}
 rand = "0.8.5"
+sha2 = "0.10"
 slog = "2.7.0"
 slog-stdlog = "4.1.1"
 stderrlog = "0.6.0"

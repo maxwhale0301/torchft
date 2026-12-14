@@ -179,6 +179,9 @@ pip install -e '.[dev]'
 
 ## Usage
 
+For the opt-in synchronous step recovery API, see [the integration guide](torchft/recovery/README.md).
+It requires a matching native extension and Lighthouse from this source tree.
+
 ### Lighthouse
 
 The lighthouse is used for fault tolerance across replicated workers (DDP/FSDP)

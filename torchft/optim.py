@@ -46,7 +46,8 @@ class OptimizerWrapper(Optimizer):
         return self.optim.state_dict()
 
     def zero_grad(self, set_to_none: bool = True) -> None:
-        self.manager.start_quorum()
+        if getattr(self.manager, "auto_begin_step", True):
+            self.manager.start_quorum()
         self.optim.zero_grad(set_to_none)
 
     # pyrefly: ignore [bad-override]

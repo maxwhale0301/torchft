@@ -38,6 +38,7 @@ use tonic::transport::Server;
 use tonic::transport::server::TcpIncoming;
 
 use crate::manager::manager_client_new;
+use crate::recovery;
 use crate::torchftpb::KillRequest;
 use crate::torchftpb::LighthouseHeartbeatRequest;
 use crate::torchftpb::LighthouseHeartbeatResponse;
@@ -47,6 +48,9 @@ use crate::torchftpb::Quorum;
 use crate::torchftpb::QuorumMember;
 use crate::torchftpb::lighthouse_service_server::LighthouseService;
 use crate::torchftpb::lighthouse_service_server::LighthouseServiceServer;
+use crate::torchftpb::{
+    AuthorizeCommitRequest, CommitDecision, RecoveryAck, RecoveryDone, StepIdentity,
+};
 
 #[derive(Clone)]
 struct QuorumMemberDetails {
@@ -55,6 +59,7 @@ struct QuorumMemberDetails {
 }
 
 struct State {
+    recovery: recovery::CommitStore,
     channel: broadcast::Sender<Quorum>,
     participants: HashMap<String, QuorumMemberDetails>,
     prev_quorum: Option<Quorum>,
@@ -281,6 +286,7 @@ impl Lighthouse {
                 prev_quorum: None,
                 quorum_id: 0,
                 heartbeats: HashMap::new(),
+                recovery: recovery::CommitStore::default(),
             }),
             opt,
             local_addr: listener.local_addr()?,
@@ -290,6 +296,10 @@ impl Lighthouse {
     }
 
     fn _quorum_tick(self: Arc<Self>, state: &mut State) -> Result<()> {
+        if state.recovery.enabled() {
+            self.check_recovery_deadlines(state);
+            return Ok(());
+        }
         let (quorum_met, reason) = quorum_compute(Instant::now(), state, &self.opt);
         self.change_logger.log_if_changed(&reason);
 
@@ -328,6 +338,7 @@ impl Lighthouse {
                 quorum_id: state.quorum_id,
                 participants,
                 created: Some(SystemTime::now().into()),
+                ..Default::default()
             };
 
             info!("Quorum! {:?}", quorum);
@@ -340,6 +351,12 @@ impl Lighthouse {
             }
         }
         Ok(())
+    }
+
+    fn check_recovery_deadlines(&self, state: &mut State) {
+        // L0 单独收紧心跳，普通弹性训练沿用原有配置。
+        let threshold = Duration::from_millis(self.opt.heartbeat_timeout_ms.min(1500));
+        state.recovery.tick(&state.heartbeats, threshold);
     }
 
     async fn _run_quorum(self: Arc<Self>) -> Result<()> {
@@ -481,6 +498,74 @@ impl Lighthouse {
 
 #[tonic::async_trait]
 impl LighthouseService for Arc<Lighthouse> {
+    async fn recovery_quorum(
+        &self,
+        request: Request<LighthouseQuorumRequest>,
+    ) -> Result<Response<LighthouseQuorumResponse>, Status> {
+        let member = request
+            .into_inner()
+            .requester
+            .ok_or_else(|| Status::invalid_argument("missing member"))?;
+        let rx = {
+            let mut state = self.state.lock().await;
+            if !state.participants.is_empty()
+                || (state.prev_quorum.is_some() && !state.recovery.enabled())
+            {
+                return Err(Status::failed_precondition("mixed quorum protocols"));
+            }
+            let ttl =
+                Duration::from_millis(self.opt.join_timeout_ms.saturating_add(30_000).max(600_000));
+            state
+                .heartbeats
+                .insert(member.replica_id.clone(), Instant::now());
+            state.recovery.join(member, self.opt.min_replicas, ttl)?
+        };
+        let quorum = recovery::receive(rx).await?;
+        self.state.lock().await.prev_quorum = Some(quorum.clone());
+        Ok(Response::new(LighthouseQuorumResponse {
+            quorum: Some(quorum),
+        }))
+    }
+
+    async fn authorize_commit(
+        &self,
+        request: Request<AuthorizeCommitRequest>,
+    ) -> Result<Response<CommitDecision>, Status> {
+        let timeout = recovery::timeout(&request)?;
+        let rx = {
+            let mut state = self.state.lock().await;
+            self.check_recovery_deadlines(&mut state);
+            state.recovery.vote(request.get_ref(), timeout)?
+        };
+        Ok(Response::new(recovery::receive(rx).await?))
+    }
+
+    async fn get_commit_certificate(
+        &self,
+        request: Request<StepIdentity>,
+    ) -> Result<Response<CommitDecision>, Status> {
+        let mut state = self.state.lock().await;
+        self.check_recovery_deadlines(&mut state);
+        Ok(Response::new(state.recovery.lookup(request.get_ref())))
+    }
+
+    async fn watch_abort(
+        &self,
+        request: Request<StepIdentity>,
+    ) -> Result<Response<CommitDecision>, Status> {
+        let rx = self.state.lock().await.recovery.watch(request.get_ref())?;
+        Ok(Response::new(recovery::receive(rx).await?))
+    }
+
+    async fn report_recovery_done(
+        &self,
+        request: Request<RecoveryDone>,
+    ) -> Result<Response<RecoveryAck>, Status> {
+        let rx = self.state.lock().await.recovery.ack(request.get_ref())?;
+        recovery::receive(rx).await?;
+        Ok(Response::new(RecoveryAck {}))
+    }
+
     async fn quorum(
         &self,
         request: Request<LighthouseQuorumRequest>,
@@ -499,6 +584,9 @@ impl LighthouseService for Arc<Lighthouse> {
             let mut state = self.state.lock().await;
 
             // implicit heartbeat
+            if state.recovery.enabled() || requester.recovery.is_some() {
+                return Err(Status::failed_precondition("mixed quorum protocols"));
+            }
             state
                 .heartbeats
                 .insert(requester.replica_id.clone(), Instant::now());
@@ -640,6 +728,7 @@ mod tests {
             prev_quorum: None,
             quorum_id: 0,
             heartbeats: HashMap::new(),
+            recovery: recovery::CommitStore::default(),
         };
 
         let now = Instant::now();
@@ -662,6 +751,7 @@ mod tests {
                     data: String::new(),
                     commit_failures: 0,
                     reconfigure_handles: vec![],
+                    recovery: None,
                 },
             },
         );
@@ -681,6 +771,7 @@ mod tests {
                     data: String::new(),
                     commit_failures: 0,
                     reconfigure_handles: vec![],
+                    recovery: None,
                 },
             },
         );
@@ -721,6 +812,7 @@ mod tests {
             prev_quorum: None,
             quorum_id: 0,
             heartbeats: HashMap::new(),
+            recovery: recovery::CommitStore::default(),
         };
 
         let now = Instant::now();
@@ -739,6 +831,7 @@ mod tests {
                     data: String::new(),
                     commit_failures: 0,
                     reconfigure_handles: vec![],
+                    recovery: None,
                 },
             },
         );
@@ -780,6 +873,7 @@ mod tests {
                     data: String::new(),
                     commit_failures: 0,
                     reconfigure_handles: vec![],
+                    recovery: None,
                 },
             },
         );
@@ -809,6 +903,7 @@ mod tests {
             prev_quorum: None,
             quorum_id: 0,
             heartbeats: HashMap::new(),
+            recovery: recovery::CommitStore::default(),
         };
 
         let now = Instant::now();
@@ -829,6 +924,7 @@ mod tests {
                     data: String::new(),
                     commit_failures: 0,
                     reconfigure_handles: vec![],
+                    recovery: None,
                 },
             },
         );
@@ -852,8 +948,10 @@ mod tests {
                 data: String::new(),
                 commit_failures: 0,
                 reconfigure_handles: vec![],
+                recovery: None,
             }],
             created: Some(SystemTime::now().into()),
+            ..Default::default()
         });
 
         assert!(quorum_compute(now, &state, &opt).0.is_some());
@@ -873,6 +971,7 @@ mod tests {
                     data: String::new(),
                     commit_failures: 0,
                     reconfigure_handles: vec![],
+                    recovery: None,
                 },
             },
         );
@@ -902,6 +1001,7 @@ mod tests {
             prev_quorum: None,
             quorum_id: 0,
             heartbeats: HashMap::new(),
+            recovery: recovery::CommitStore::default(),
         };
 
         let now = Instant::now();
@@ -919,6 +1019,7 @@ mod tests {
                     data: String::new(),
                     commit_failures: 0,
                     reconfigure_handles: vec![],
+                    recovery: None,
                 },
                 QuorumMember {
                     replica_id: "b".to_string(),
@@ -930,9 +1031,11 @@ mod tests {
                     data: String::new(),
                     commit_failures: 0,
                     reconfigure_handles: vec![],
+                    recovery: None,
                 },
             ],
             created: Some(SystemTime::now().into()),
+            ..Default::default()
         });
 
         state.participants.insert(
@@ -949,6 +1052,7 @@ mod tests {
                     data: String::new(),
                     commit_failures: 0,
                     reconfigure_handles: vec![],
+                    recovery: None,
                 },
             },
         );
@@ -969,6 +1073,7 @@ mod tests {
                     data: String::new(),
                     commit_failures: 0,
                     reconfigure_handles: vec![],
+                    recovery: None,
                 },
             },
         );
@@ -1020,6 +1125,7 @@ mod tests {
                     data: String::new(),
                     commit_failures: 0,
                     reconfigure_handles: vec![],
+                    recovery: None,
                 }),
             });
 
@@ -1048,6 +1154,7 @@ mod tests {
             prev_quorum: None,
             quorum_id: 0,
             heartbeats: HashMap::new(),
+            recovery: recovery::CommitStore::default(),
         };
 
         let now = Instant::now();
@@ -1068,6 +1175,7 @@ mod tests {
                     data: String::new(),
                     commit_failures: 0,
                     reconfigure_handles: vec![],
+                    recovery: None,
                 },
             },
         );
@@ -1096,6 +1204,7 @@ mod tests {
             data: String::new(),
             commit_failures: 0,
             reconfigure_handles: vec![],
+            recovery: None,
         }];
         let b = vec![QuorumMember {
             replica_id: "1".to_string(),
@@ -1107,6 +1216,7 @@ mod tests {
             data: String::new(),
             commit_failures: 0,
             reconfigure_handles: vec![],
+            recovery: None,
         }];
 
         // replica_id is the same
@@ -1122,6 +1232,7 @@ mod tests {
             data: String::new(),
             commit_failures: 0,
             reconfigure_handles: vec![],
+            recovery: None,
         }];
         // replica_id changed
         assert!(quorum_changed(&a, &c));
@@ -1140,6 +1251,7 @@ mod tests {
                 data: String::new(),
                 commit_failures: 0,
                 reconfigure_handles: vec![],
+                recovery: None,
             }
         }
 
@@ -1254,6 +1366,7 @@ mod tests {
                 data: String::new(),
                 commit_failures,
                 reconfigure_handles: vec![],
+                recovery: None,
             }
         }
 

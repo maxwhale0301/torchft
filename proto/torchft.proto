@@ -46,12 +46,17 @@ message QuorumMember {
   string data = 7;
   // Process group reconfigure handles, indexed by group rank.
   repeated string reconfigure_handles = 9;
+  RecoveryMember recovery = 10;
 }
 
 message Quorum {
   int64 quorum_id = 1;
   repeated QuorumMember participants = 2;
   google.protobuf.Timestamp created = 3;
+  CommitCertificate commit_certificate = 4;
+  StepIdentity attempt = 5;
+  bool recovery_required = 6;
+  uint64 elapsed_ms = 7;
 }
 
 message LighthouseQuorumRequest {
@@ -72,6 +77,12 @@ service LighthouseService {
   rpc Quorum(LighthouseQuorumRequest) returns (LighthouseQuorumResponse);
   rpc Heartbeat(LighthouseHeartbeatRequest)
       returns (LighthouseHeartbeatResponse);
+  rpc RecoveryQuorum(LighthouseQuorumRequest)
+      returns (LighthouseQuorumResponse);
+  rpc AuthorizeCommit(AuthorizeCommitRequest) returns (CommitDecision);
+  rpc GetCommitCertificate(StepIdentity) returns (CommitDecision);
+  rpc WatchAbort(StepIdentity) returns (CommitDecision);
+  rpc ReportRecoveryDone(RecoveryDone) returns (RecoveryAck);
 }
 
 message ManagerQuorumRequest {
@@ -82,6 +93,7 @@ message ManagerQuorumRequest {
   bool init_sync = 5;
   int64 commit_failures = 6;
   string reconfigure_handle = 7;
+  RecoveryMember recovery = 8;
 }
 
 message ManagerQuorumResponse {
@@ -102,6 +114,10 @@ message ManagerQuorumResponse {
   repeated string replica_ids = 13;
   // This group rank's reconfigure handles, ordered by replica rank.
   repeated string reconfigure_handles = 14;
+  CommitCertificate commit_certificate = 15;
+  StepIdentity attempt = 16;
+  bool recovery_required = 17;
+  uint64 elapsed_ms = 18;
 }
 
 message CheckpointMetadataRequest {
@@ -132,4 +148,97 @@ service ManagerService {
       returns (CheckpointMetadataResponse);
   rpc ShouldCommit(ShouldCommitRequest) returns (ShouldCommitResponse);
   rpc Kill(KillRequest) returns (KillResponse);
+  rpc RecoveryQuorum(ManagerQuorumRequest) returns (ManagerQuorumResponse);
+  rpc AuthorizeCommit(AuthorizeCommitRequest) returns (CommitDecision);
+  rpc GetCommitCertificate(StepIdentity) returns (CommitDecision);
+  rpc ReportError(AuthorizeCommitRequest) returns (CommitDecision);
+  rpc WatchAbort(StepIdentity) returns (CommitDecision);
+  rpc SyncGroupFailure(GroupStatus) returns (GroupResult);
 }
+
+// L0 单独协商版本，旧服务遇到新 RPC 会直接拒绝，不会把它当成普通 quorum。
+message RecoveryMember {
+  string protocol_version = 1;
+  bool supports_commit_certificate = 2;
+  string run_id = 3;
+  int64 incarnation_id = 4;
+  int64 previous_epoch = 5;
+  string commit_id = 6;
+  bool dirty = 7;
+  bool source_ready = 8;
+  bool rejoining = 9;
+  uint64 replicas = 10;
+  uint64 elapsed_ms = 11;
+}
+
+message StepIdentity {
+  string run_id = 1;
+  int64 incarnation_id = 2;
+  int64 base_step = 3;
+  int64 attempt_epoch = 4;
+  int64 quorum_id = 5;
+  string commit_id = 6;
+}
+
+message CommitCertificate {
+  string certificate_id = 1;
+  string run_id = 2;
+  int64 incarnation_id = 3;
+  int64 base_step = 4;
+  int64 target_step = 5;
+  int64 attempt_epoch = 6;
+  string commit_id = 7;
+  int64 quorum_id = 8;
+  repeated string member_set = 9;
+  string producer = 10;
+  int64 produced_at = 11;
+  string checksum = 12;
+}
+
+message AuthorizeCommitRequest {
+  StepIdentity attempt = 1;
+  string group_id = 2;
+  int64 group_rank = 3;
+  bool vote_commit = 4;
+  uint64 elapsed_ms = 5;
+}
+
+message CommitDecision {
+  bool vote_closed = 1;
+  CommitCertificate certificate = 2;
+}
+
+enum Phase {
+  FAILED = 0;
+  PREPARED = 1;
+  PUBLISHED = 2;
+  FINISHED = 3;
+  RECOVERED = 4;
+}
+
+message GroupStatus {
+  StepIdentity attempt = 1;
+  int64 group_rank = 2;
+  Phase phase = 3;
+  bool dirty = 4;
+  bool need_device_recovery = 5;
+  bool recoverable = 6;
+  bool can_finish = 7;
+  string state_id = 8;
+  bool optimizer_finished = 9;
+}
+
+message GroupResult {
+  bool interrupted = 1;
+  bool dirty = 2;
+  bool need_device_recovery = 3;
+  bool recoverable = 4;
+  bool can_finish = 5;
+}
+
+message RecoveryDone {
+  StepIdentity attempt = 1;
+  string group_id = 2;
+  string state_id = 3;
+}
+message RecoveryAck {}

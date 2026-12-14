@@ -7,6 +7,7 @@
 pub mod lighthouse;
 pub mod manager;
 mod net;
+mod recovery;
 mod retry;
 mod timeout;
 
@@ -46,6 +47,10 @@ use crate::torchftpb::ManagerQuorumRequest;
 use crate::torchftpb::ShouldCommitRequest;
 use crate::torchftpb::lighthouse_service_client::LighthouseServiceClient;
 use crate::torchftpb::manager_service_client::ManagerServiceClient;
+use crate::torchftpb::{
+    AuthorizeCommitRequest, CommitDecision, GroupResult, GroupStatus, Phase, RecoveryMember,
+    StepIdentity,
+};
 
 // Get the number of threads to use for the tokio runtime
 fn num_threads() -> usize {
@@ -159,6 +164,40 @@ struct ManagerClient {
 }
 
 #[pymethods]
+impl torchftpb::CommitCertificate {
+    fn valid_checksum(&self) -> bool {
+        self.digest() == self.checksum
+    }
+}
+
+impl ManagerClient {
+    fn step_rpc<T: Send, F>(
+        &self,
+        py: Python<'_>,
+        timeout: Duration,
+        future: F,
+    ) -> Result<T, StatusError>
+    where
+        F: std::future::Future<Output = Result<tonic::Response<T>, Status>> + Send,
+    {
+        py.detach(move || {
+            self.runtime.block_on(async {
+                let result = tokio::time::timeout(timeout, future)
+                    .await
+                    .map_err(|_| Status::deadline_exceeded("step RPC timed out"))??;
+                Ok(result.into_inner())
+            })
+        })
+    }
+}
+
+fn step_request<T>(msg: T, timeout: Duration) -> tonic::Request<T> {
+    let mut request = tonic::Request::new(msg);
+    request.set_timeout(timeout);
+    request
+}
+
+#[pymethods]
 impl ManagerClient {
     #[new]
     fn new(py: Python<'_>, addr: String, connect_timeout: Duration) -> PyResult<Self> {
@@ -175,6 +214,164 @@ impl ManagerClient {
 
             Ok(Self { runtime, client })
         })
+    }
+
+    #[pyo3(signature = (group_rank, step, reconfigure_handle, timeout, *, run_id, incarnation_id, previous_epoch, commit_id, replicas, dirty, source_ready, rejoining, elapsed_ms))]
+    fn recovery_quorum(
+        &self,
+        py: Python<'_>,
+        group_rank: i64,
+        step: i64,
+        reconfigure_handle: String,
+        timeout: Duration,
+        run_id: String,
+        incarnation_id: i64,
+        previous_epoch: i64,
+        commit_id: String,
+        replicas: u64,
+        dirty: bool,
+        source_ready: bool,
+        rejoining: bool,
+        elapsed_ms: u64,
+    ) -> Result<QuorumResult, StatusError> {
+        let req = ManagerQuorumRequest {
+            group_rank,
+            step,
+            reconfigure_handle,
+            recovery: Some(RecoveryMember {
+                protocol_version: "1".into(),
+                supports_commit_certificate: true,
+                run_id,
+                incarnation_id,
+                previous_epoch,
+                commit_id,
+                replicas,
+                dirty,
+                source_ready,
+                rejoining,
+                elapsed_ms,
+            }),
+            ..Default::default()
+        };
+        let response = self.step_rpc(
+            py,
+            timeout,
+            self.client
+                .clone()
+                .recovery_quorum(step_request(req, timeout)),
+        )?;
+        Ok(response.into())
+    }
+
+    fn authorize_commit(
+        &self,
+        py: Python<'_>,
+        group_rank: i64,
+        attempt: StepIdentity,
+        vote_commit: bool,
+        timeout: Duration,
+    ) -> Result<CommitDecision, StatusError> {
+        let req = AuthorizeCommitRequest {
+            attempt: Some(attempt),
+            group_rank,
+            vote_commit,
+            ..Default::default()
+        };
+        self.step_rpc(
+            py,
+            timeout,
+            self.client
+                .clone()
+                .authorize_commit(step_request(req, timeout)),
+        )
+    }
+
+    fn get_commit_certificate(
+        &self,
+        py: Python<'_>,
+        attempt: StepIdentity,
+        timeout: Duration,
+    ) -> Result<CommitDecision, StatusError> {
+        self.step_rpc(
+            py,
+            timeout,
+            self.client
+                .clone()
+                .get_commit_certificate(step_request(attempt, timeout)),
+        )
+    }
+
+    fn report_error(
+        &self,
+        py: Python<'_>,
+        group_rank: i64,
+        attempt: StepIdentity,
+        elapsed_ms: u64,
+        timeout: Duration,
+    ) -> Result<CommitDecision, StatusError> {
+        let req = AuthorizeCommitRequest {
+            attempt: Some(attempt),
+            group_rank,
+            elapsed_ms,
+            ..Default::default()
+        };
+        self.step_rpc(
+            py,
+            timeout,
+            self.client.clone().report_error(step_request(req, timeout)),
+        )
+    }
+
+    fn watch_abort(
+        &self,
+        py: Python<'_>,
+        attempt: StepIdentity,
+        timeout: Duration,
+    ) -> Result<CommitDecision, StatusError> {
+        self.step_rpc(
+            py,
+            timeout,
+            self.client
+                .clone()
+                .watch_abort(step_request(attempt, timeout)),
+        )
+    }
+
+    #[pyo3(signature = (group_rank, attempt, phase, state_id, timeout, *, dirty=false, need_device_recovery=false, recoverable=true, can_finish=false, optimizer_finished=false))]
+    fn sync_group_failure(
+        &self,
+        py: Python<'_>,
+        group_rank: i64,
+        attempt: StepIdentity,
+        phase: &str,
+        state_id: String,
+        timeout: Duration,
+        dirty: bool,
+        need_device_recovery: bool,
+        recoverable: bool,
+        can_finish: bool,
+        optimizer_finished: bool,
+    ) -> Result<GroupResult, StatusError> {
+        let phase = Phase::from_str_name(phase)
+            .ok_or_else(|| Status::invalid_argument("unknown step phase"))?;
+        let req = GroupStatus {
+            group_rank,
+            attempt: Some(attempt),
+            phase: phase as i32,
+            state_id,
+            dirty,
+            need_device_recovery,
+            recoverable,
+            can_finish,
+            optimizer_finished,
+        };
+        self.step_rpc(
+            py,
+            timeout,
+            self.client
+                .clone()
+                .sync_group_failure(step_request(req, timeout)),
+        )
     }
 
     fn _quorum(
@@ -198,6 +395,7 @@ impl ManagerClient {
                 init_sync,
                 commit_failures,
                 reconfigure_handle,
+                recovery: None,
             });
 
             // This timeout is processed on the server side so we also enable
@@ -206,21 +404,7 @@ impl ManagerClient {
 
             let response = self.runtime.block_on(self.client.clone().quorum(request))?;
             let resp = response.into_inner();
-            Ok(QuorumResult {
-                quorum_id: resp.quorum_id,
-                replica_rank: resp.replica_rank,
-                replica_world_size: resp.replica_world_size,
-                recover_src_manager_address: resp.recover_src_manager_address,
-                recover_src_replica_rank: resp.recover_src_replica_rank,
-                recover_dst_replica_ranks: resp.recover_dst_replica_ranks,
-                store_address: resp.store_address,
-                max_step: resp.max_step,
-                max_replica_rank: resp.max_replica_rank,
-                max_world_size: resp.max_world_size,
-                heal: resp.heal,
-                replica_ids: resp.replica_ids,
-                reconfigure_handles: resp.reconfigure_handles,
-            })
+            Ok(resp.into())
         })
     }
 
@@ -287,6 +471,30 @@ impl ManagerClient {
     }
 }
 
+impl From<torchftpb::ManagerQuorumResponse> for QuorumResult {
+    fn from(resp: torchftpb::ManagerQuorumResponse) -> Self {
+        QuorumResult {
+            quorum_id: resp.quorum_id,
+            replica_rank: resp.replica_rank,
+            replica_world_size: resp.replica_world_size,
+            recover_src_manager_address: resp.recover_src_manager_address,
+            recover_src_replica_rank: resp.recover_src_replica_rank,
+            recover_dst_replica_ranks: resp.recover_dst_replica_ranks,
+            store_address: resp.store_address,
+            max_step: resp.max_step,
+            max_replica_rank: resp.max_replica_rank,
+            max_world_size: resp.max_world_size,
+            heal: resp.heal,
+            replica_ids: resp.replica_ids,
+            reconfigure_handles: resp.reconfigure_handles,
+            attempt: resp.attempt,
+            commit_certificate: resp.commit_certificate,
+            recovery_required: resp.recovery_required,
+            elapsed_ms: resp.elapsed_ms,
+        }
+    }
+}
+
 #[pyclass(get_all, set_all)]
 struct QuorumResult {
     quorum_id: i64,
@@ -302,6 +510,10 @@ struct QuorumResult {
     heal: bool,
     replica_ids: Vec<String>,
     reconfigure_handles: Vec<String>,
+    attempt: Option<torchftpb::StepIdentity>,
+    commit_certificate: Option<torchftpb::CommitCertificate>,
+    recovery_required: bool,
+    elapsed_ms: u64,
 }
 
 #[pymethods]
@@ -322,6 +534,10 @@ impl QuorumResult {
             heal: false,
             replica_ids: Vec::new(),
             reconfigure_handles: Vec::new(),
+            attempt: None,
+            commit_certificate: None,
+            recovery_required: false,
+            elapsed_ms: 0,
         }
     }
 }
@@ -565,6 +781,7 @@ impl LighthouseClient {
                     data: data_string,
                     commit_failures: 0,
                     reconfigure_handles: vec![],
+                    recovery: None,
                 }),
             });
 
@@ -769,6 +986,11 @@ fn _torchft(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<LighthouseServer>()?;
     m.add_class::<LighthouseClient>()?;
     m.add_class::<QuorumResult>()?;
+    m.add_class::<torchftpb::CommitCertificate>()?;
+    m.add_class::<torchftpb::CommitDecision>()?;
+    m.add_class::<torchftpb::StepIdentity>()?;
+    m.add_class::<torchftpb::GroupResult>()?;
+    m.add("RECOVERY_PROTOCOL_VERSION", 1)?;
     m.add_function(wrap_pyfunction!(lighthouse_main, m)?)?;
 
     Ok(())

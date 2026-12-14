@@ -78,6 +78,15 @@ class FuturesTest(TestCase):
         with context_timeout(fail, timedelta(seconds=10)):
             pass
 
+    def test_context_timeout_cancels_on_exception(self) -> None:
+        fired = threading.Event()
+        with (
+            self.assertRaisesRegex(RuntimeError, "interrupted"),
+            context_timeout(fired.set, timedelta(milliseconds=25)),
+        ):
+            raise RuntimeError("interrupted")
+        self.assertFalse(fired.wait(0.1))
+
     @skipUnless(torch.accelerator.is_available(), "no accelerator is available")
     def test_stream_timeout(self) -> None:
         torch.accelerator.synchronize()
@@ -120,7 +129,6 @@ class FuturesTest(TestCase):
 
         def custom_exit(_) -> None:
             # 3. When event loop is stuck, exit(1) is called
-            nonlocal exit_event
             exit_event.set()
 
         mock_exit.side_effect = custom_exit
@@ -129,7 +137,6 @@ class FuturesTest(TestCase):
 
         def callback() -> None:
             # 2. Make sure callback blocks event loop
-            nonlocal callback_event
             callback_event.wait()
 
         context_event: threading.Event = threading.Event()
@@ -137,7 +144,6 @@ class FuturesTest(TestCase):
         def thread_fn() -> None:
             with context_timeout(callback, timedelta(seconds=0.01)):
                 # 1. Make sure context doesn't finish in time
-                nonlocal context_event
                 context_event.wait()
 
         thread = threading.Thread(target=thread_fn)

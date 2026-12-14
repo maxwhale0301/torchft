@@ -8,6 +8,42 @@ from dataclasses import dataclass
 from datetime import timedelta
 from typing import Hashable, List, Optional
 
+RECOVERY_PROTOCOL_VERSION: int
+
+class StepIdentity:
+    run_id: str
+    incarnation_id: int
+    base_step: int
+    attempt_epoch: int
+    quorum_id: int
+    commit_id: str
+
+class CommitCertificate:
+    certificate_id: str
+    run_id: str
+    incarnation_id: int
+    base_step: int
+    target_step: int
+    attempt_epoch: int
+    commit_id: str
+    quorum_id: int
+    member_set: list[str]
+    producer: str
+    produced_at: int
+    checksum: str
+    def valid_checksum(self) -> bool: ...
+
+class CommitDecision:
+    vote_closed: bool
+    certificate: Optional[CommitCertificate]
+
+class GroupResult:
+    interrupted: bool
+    dirty: bool
+    need_device_recovery: bool
+    recoverable: bool
+    can_finish: bool
+
 class ManagerClient:
     def __init__(self, addr: str, connect_timeout: timedelta) -> None: ...
     def _quorum(
@@ -22,6 +58,57 @@ class ManagerClient:
         init_sync: bool = True,
     ) -> QuorumResult: ...
     def _checkpoint_metadata(self, rank: int, timeout: timedelta) -> str: ...
+    def recovery_quorum(
+        self,
+        group_rank: int,
+        step: int,
+        reconfigure_handle: str,
+        timeout: timedelta,
+        *,
+        run_id: str,
+        incarnation_id: int,
+        previous_epoch: int,
+        commit_id: str,
+        replicas: int,
+        dirty: bool,
+        source_ready: bool,
+        rejoining: bool,
+        elapsed_ms: int,
+    ) -> QuorumResult: ...
+    def authorize_commit(
+        self,
+        group_rank: int,
+        attempt: StepIdentity,
+        vote_commit: bool,
+        timeout: timedelta,
+    ) -> CommitDecision: ...
+    def get_commit_certificate(
+        self, attempt: StepIdentity, timeout: timedelta
+    ) -> CommitDecision: ...
+    def report_error(
+        self,
+        group_rank: int,
+        attempt: StepIdentity,
+        elapsed_ms: int,
+        timeout: timedelta,
+    ) -> CommitDecision: ...
+    def watch_abort(
+        self, attempt: StepIdentity, timeout: timedelta
+    ) -> CommitDecision: ...
+    def sync_group_failure(
+        self,
+        group_rank: int,
+        attempt: StepIdentity,
+        phase: str,
+        state_id: str,
+        timeout: timedelta,
+        *,
+        dirty: bool = False,
+        need_device_recovery: bool = False,
+        recoverable: bool = True,
+        can_finish: bool = False,
+        optimizer_finished: bool = False,
+    ) -> GroupResult: ...
     def should_commit(
         self,
         group_rank: int,
@@ -31,6 +118,10 @@ class ManagerClient:
     ) -> bool: ...
 
 class QuorumResult:
+    attempt: Optional[StepIdentity]
+    commit_certificate: Optional[CommitCertificate]
+    recovery_required: bool
+    elapsed_ms: int
     quorum_id: int
     replica_rank: int
     replica_world_size: int
