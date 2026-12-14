@@ -4,6 +4,8 @@
 
 `torchft.recovery` 是可选入口，适用于进程仍存活、成员固定、各组分片相同的同步副本。副本数可取任意正整数。Lighthouse 的 `min_replicas` 和各 Manager 的 `min_replica_size` 都取本次作业的副本总数。单副本没有外部恢复源。普通 `torchft.Manager` 仍沿用原流程。请从同一份源码构建 Python wheel、PyO3 扩展和 Lighthouse，参见[源码安装](../../README.md#installing-from-source)。每次独立启动使用新的 run ID 或 incarnation ID。Lighthouse 只保存本次进程内的证书，丢失控制面时需要整组重启。
 
+在单机 8 卡上验证训练端时，按[Ascend 910B 实验清单](ascend_910b_8p_checklist.md)运行六种拓扑。清单列出逐步回滚与前滚判据、健康副本的等待位置，以及需要单独注入的 HCCL 和 UCE 场景。
+
 ## 接入
 
 每个 rank 提供[状态适配器与通信后端](protocols.py)。启动时会校验协议版本及方法签名。框架负责实现本地设备和状态操作，TorchFT 负责表决、分诊、选源与下一轮会合。下面的函数假设分布式环境变量和 Lighthouse 已配置，`backend` 与 `pg` 使用同一跨组进程组，`make_adapter` 绑定训练器及其稳定的数据迭代器。
