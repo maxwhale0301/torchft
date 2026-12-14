@@ -216,7 +216,7 @@ impl ManagerClient {
         })
     }
 
-    #[pyo3(signature = (group_rank, step, reconfigure_handle, timeout, *, run_id, incarnation_id, previous_epoch, commit_id, replicas, dirty, source_ready, rejoining, elapsed_ms))]
+    #[pyo3(signature = (group_rank, step, reconfigure_handle, timeout, *, run_id, incarnation_id, previous_epoch, commit_id, replicas, dirty, source_ready, rejoining, elapsed_ms, elastic=None))]
     fn recovery_quorum(
         &self,
         py: Python<'_>,
@@ -233,13 +233,25 @@ impl ManagerClient {
         source_ready: bool,
         rejoining: bool,
         elapsed_ms: u64,
+        elastic: Option<(u64, i64, String)>,
     ) -> Result<QuorumResult, StatusError> {
+        let elastic = match elastic {
+            Some((min_replicas, final_step, phase)) => Some(torchftpb::ElasticMembership {
+                min_replicas,
+                final_step,
+                phase: torchftpb::elastic_membership::Phase::from_str_name(&phase)
+                    .ok_or_else(|| Status::invalid_argument("invalid elastic phase"))?
+                    as i32,
+            }),
+            None => None,
+        };
         let req = ManagerQuorumRequest {
             group_rank,
             step,
             reconfigure_handle,
             recovery: Some(RecoveryMember {
-                protocol_version: "1".into(),
+                protocol_version: if elastic.is_some() { "elastic/1" } else { "1" }.into(),
+                elastic,
                 supports_commit_certificate: true,
                 run_id,
                 incarnation_id,
@@ -491,6 +503,7 @@ impl From<torchftpb::ManagerQuorumResponse> for QuorumResult {
             commit_certificate: resp.commit_certificate,
             recovery_required: resp.recovery_required,
             elapsed_ms: resp.elapsed_ms,
+            detached: resp.detached,
         }
     }
 }
@@ -514,6 +527,7 @@ struct QuorumResult {
     commit_certificate: Option<torchftpb::CommitCertificate>,
     recovery_required: bool,
     elapsed_ms: u64,
+    detached: bool,
 }
 
 #[pymethods]
@@ -538,6 +552,7 @@ impl QuorumResult {
             commit_certificate: None,
             recovery_required: false,
             elapsed_ms: 0,
+            detached: false,
         }
     }
 }
@@ -991,6 +1006,7 @@ fn _torchft(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<torchftpb::StepIdentity>()?;
     m.add_class::<torchftpb::GroupResult>()?;
     m.add("RECOVERY_PROTOCOL_VERSION", 1)?;
+    m.add("ELASTIC_RECOVERY_PROTOCOL_VERSION", 1)?;
     m.add_function(wrap_pyfunction!(lighthouse_main, m)?)?;
 
     Ok(())

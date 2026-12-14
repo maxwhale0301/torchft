@@ -1,14 +1,15 @@
-# 单机 8 卡 Ascend 910B 同步 Step 恢复实验清单
+# 单机 8 卡 Ascend 910B Step 恢复实验清单
 
-2026-12-14，Codex。适用 [TorchFT 恢复协议 v1](README.md) 和配套 torchtitan-npu 训练端。以下均为待验项。
+2026-12-15，Codex。适用 [TorchFT 恢复协议 v1 和 elastic/1](README.md) 及配套 torchtitan-npu 训练端。以下均为待验项。
 
-先跑 **`tp2_ep4`**。8 卡分为 A、B 两个同步副本，A 使用可见卡列表的前 4 张，B 使用后 4 张。B 出错时，检查 A 是否保留正确版本、B 的 4 个 rank 能否全部恢复、第 6 步能否与无故障基线一致。若只有一轮机时，完成第 1 至 3 节并保存整个输出目录。
+先跑 **`tp2_ep4`**。8 卡分为 A、B 两个副本，A 使用可见卡列表的前 4 张，B 使用后 4 张。先按第 1 至 3 节核对默认同步恢复，再按第 6 节分别验证弹性缩容和 D2D 归队。两种模式各自生成无故障基线，保存整个输出目录。
 
 | 范围 | 操作 | 能得出的结论 |
 | --- | --- | --- |
 | 第 1 至 3 节 | 运行现有双阶段探针，实际执行模型、HCCL 与 D2D，软件注入异常和丢回复 | 指定拓扑的重放、查证、传输和后续训练是否正确 |
 | 第 4 节 | 使用独立的受控任务验证通信阻塞、拒绝恢复和真实 UCE | 进程是否存活、是否真的停卡和修复、是否应退出 |
 | 第 5 节 | 汇总证据，另测无探针基线 | 恢复时延、正常路径开销和数值影响 |
+| 第 6 节 | 只对弹性模式分别注入票前污染和票后部分写入 | 健康组能否继续提交，故障组能否恢复最新发布版本后共同训练 |
 
 ## 1. 上机准备
 
@@ -19,7 +20,7 @@
 
 ### 取得配套源码并安装
 
-从本仓 `feat/l0-step-recovery` 根目录开始，后续代码块使用同一 Bash 会话。TorchFT 协议实现基线为 `a3f476d`。训练入口在单独的 torchtitan-npu 仓，分支为 `feat/torchft-l0-step-recovery`。已有工作树时可先设置 `TITAN_SRC`。只有离线包时，解压 `torchft-step-recovery-910b-v2.tar.gz` 后将 `TITAN_BUNDLE` 设为其中 `torchtitan-npu.bundle` 的绝对路径。脚本只在目标目录不存在时克隆。
+从本仓 `feat/l0-step-recovery` 根目录开始，后续代码块使用同一 Bash 会话。TorchFT 同步协议基线为 `a3f476d`。训练入口在单独的 torchtitan-npu 仓，分支为 `feat/torchft-l0-step-recovery`。已有工作树时可先设置 `TITAN_SRC`。只有离线包时，解压 `torchft-step-recovery-910b-v3.tar.gz` 后将 `TITAN_BUNDLE` 设为其中 `torchtitan-npu.bundle` 的绝对路径。脚本只在目标目录不存在时克隆。v2 包仅支持同步模式，第 6 节需使用成套的 v3 源码或对应分支的弹性版本。
 
 ```bash
 set -euo pipefail
@@ -32,7 +33,7 @@ if [[ ! -e "$TITAN_SRC" ]]; then
 fi
 git -C "$TORCHFT_SRC" merge-base --is-ancestor a3f476d53626450e6e8ebeb5f68eafb4626b01e0 HEAD
 cd "$TITAN_SRC"
-test "$(git rev-parse HEAD)" = 24a11c6b52c444a22de55faa78afa398340dc9a3
+git merge-base --is-ancestor 24a11c6b52c444a22de55faa78afa398340dc9a3 HEAD
 test -f tests/integration_tests/step_recovery.py
 test -d tests/assets/c4_test
 test -d tests/assets/deepseek_v3
@@ -74,7 +75,7 @@ print("PyO3", _torchft.__file__, "A", cards[:4], "B", cards[4:])
 PY
 ```
 
-## 2. 执行自动实验
+## 2. 执行默认同步模式的自动实验
 
 每个命令依次进行参数检查、运行时预检、无故障训练和注入训练。脚本自行创建 Lighthouse 和每组 torchrun，`--max-restarts=0`。`--dry-run` 只检查配置，`--check-runtime` 另查算子替换及可见设备。只有正式执行后出现 `L0 PASS` 且返回码为 0 才通过功能验证。`--timeout` 是每个训练阶段的秒数上限，恢复时限另见第 5 节。
 
@@ -170,7 +171,7 @@ PY
 
 同步协议固定成员，所有副本共同授权。授权前收到拒票，A 结束旧轮，保留 `S_K`，必要时向 B 供源，两组各自回到本地输入起点。授权后 A 可以完成已获授权的更新，发布 `S_(K+1)`。A 在 `prepare_next_step()` 会合，直到所需恢复与全员 `RECOVERED` 确认结束。末步也要服务这次会合。A 不会独自执行下一训练步或覆盖供源分片。
 
-当前没有“健康组连续训练多步”的开关。D2D 直接读取原位分片，下一轮写入会覆盖供源版本。若改为异步追赶，还需独立处理分片版本隔离、缺席副本的梯度贡献和重新加入规则。
+第 6 节显式切换到 `elastic` 后，健康组可在修复期间连续提交。供源会在归队边界暂停更新，保持 D2D 读取的原位分片稳定。
 
 训练暂停不必然触发 `stop_device`。配套后端接到未授权的中断通知时会停止发起旧轮通信，等待本地退出信号最多 200 毫秒。若已退出，通常只需重建跨副本通信组。若仍阻塞，A 的 rank 也可能停卡。是否需要设备恢复在每个副本内部汇聚，不能据此认定对端所有设备均坏。纯 HCCL 原地重启默认关闭，停卡后未满足重启条件则退出。
 
@@ -216,8 +217,55 @@ PY
 | --- | --- | --- | --- | --- | --- | --- | --- |
 |  |  |  |  |  |  |  |  |
 
+## 6. 验证弹性缩容和自动 D2D 归队
+
+沿用第 1 节的 Bash 会话、设备分配和空闲端口。确认当前 Python、原生扩展和训练仓都有弹性入口。第 2 节的默认命令及其判断标准保持独立。
+
+```bash
+cd "$TITAN_SRC"
+git merge-base --is-ancestor add5f156d82be25e3e57b5d5b20ebe5f644f5c64 HEAD
+test -f tests/integration_tests/step_recovery_elastic.py
+test -f "$TORCHFT_SRC/src/recovery/elastic.rs"
+python - <<'PY'
+from torchft import _torchft
+from torchft.recovery import ElasticStateAdapter
+assert _torchft.ELASTIC_RECOVERY_PROTOCOL_VERSION == 1
+print("elastic/1", _torchft.__file__, ElasticStateAdapter.__name__)
+PY
+run_910b_elastic_case() (
+    set -euo pipefail
+    local profile="$1" fault="$2"
+    local folder="$OUT/elastic-$profile-$fault"
+    mkdir "$folder"
+    local cmd=(python -m tests.integration_tests.step_recovery
+        --profile "$profile" --steps 6 --timeout 1700 --dump_folder "$folder"
+        --recovery-mode elastic --elastic-fault "$fault")
+    "${cmd[@]}" --dry-run |& tee "$folder/dry-run.log"
+    "${cmd[@]}" --check-runtime |& tee "$folder/preflight.log"
+    "${cmd[@]}" |& tee "$folder/run.log"
+    grep -F "L0 elastic PASS $profile $fault," "$folder/run.log"
+    cat "$folder/elastic_recovery.json"
+)
+run_910b_elastic_case tp2_ep4 pre_dirty
+run_910b_elastic_case tp2_ep4 post_dirty
+```
+
+| 勾选 | 第 2 步故障 | 提交与归队的判据 |
+| --- | --- | --- |
+| ☐ | `pre_dirty`，A 的 rank 0 在表决前污染参数 | 旧轮拒绝。B 压缩为逻辑副本 0，物理卡不变。B 单独重算完整第 2 步，继续提交第 3 步。随后 B 的每个 rank 向 A 对应 rank 供源 |
+| ☐ | `post_dirty`，B 的 rank 0 已写优化器，尚未推进 LR | 保留双组已授权的第 2 步，A 发布该步，再单独完成第 3 步。随后 A 向 B 全组供源，B 不重复更新或补发缺席步骤的指标 |
+
+- [ ] 两例各从同模式基线第 1 步的完整 DCP 与本地游标启动。探针等待健康组实际发布第 3 步后才允许故障组报 `READY`。从 `fault/replica-*-rank-*.json` 核对 `commits`、`ready_ns`、`heals`、`steps` 和 `published`，验收 `3 ≤ M = rejoined_step < 6`。未就绪就卡住或第 6 步才归队均无法证明恢复后共同训练。
+- [ ] 核对进程组代次 1 → 2 → 3。健康组在缩容时保留自己的已发布版本，故障组从 1 直接进入第 3 代。同一次归队只接收一个步号 M。D2D 开始至 ACK 之间不得写下一步。M+1 起两组均参与，末步各对应 rank 的参数、优化器槽位和调度器一致。
+- [ ] 固定 GBS 8。每组内 `dp_shard=2, TP=2, EP=4`，正常每组 2 个累积单元，缩容后健康组 4 个。按各步 `attempts` 核对真实参与计算的 `used`、样本顺序和有效 token 分母。故障组只在 CPU 上追赶数据，检查本地游标、样本滚动摘要、LR 与已见 token。
+- [ ] 归队前第 2 到 M−1 步跳过所有 DCP。检查 `skipped_checkpoints` 和磁盘目录，从 M 步恢复各组游标存盘，末步具备完整状态。用同模式基线核对 TensorBoard、loss 和 grad_norm。脚本使用试验阈值 `math.isclose(rel_tol=1e-3, abs_tol=1e-5)`，同时记录 `max_absolute_error`。重复无故障运行以校准阈值，规约顺序与随机流消耗会影响跨运行数值。
+- [ ] 记录健康组独立完成的步数、PG 重建、D2D 与游标追赶。报告中的 `ready_to_ack_ms` 包含就绪后等待提交边界的时间以及探针开销。另据 `L0 quorum`、`L0 PG ready` 和 `T4` 区分等待与实际传输。传输及 ACK 的预算为 10 秒，包含补读缺席数据。第 5 节同步恢复的总时限不直接用于整个离组期。
+- [ ] 先跑通上述两例，再用相同函数依次替换 profile 为 `cp2_ep4`、`efsdp`、`hsdp` 和 `flash`。单副本没有 D2D 源。需单独验证平台设备事件时，沿用第 4 节准入，不把软件异常计作真实 UCE。
+
+实际训练在两组都显式设置 `--fault-tolerance.recovery-mode=elastic --fault-tolerance.elastic-min-replicas=1`，并使用相同的正整数 `--training.steps`。Lighthouse 和 Manager 的启动人数仍是 2。故障组必须显式离组，单纯失去心跳不会放行。把下限改成 2 时，剩余的一组会等待伙伴归队。末步总要等齐。无可信发布者、失去进程、缺失证书或超时应退出，交外部系统重启。
+
 ### 复查入口
 
-- TorchFT 的[训练回调](runner.py)、[分诊和会合](manager_ex.py)、[控制面投票与恢复确认](../../src/recovery.rs)、[分片传输](transport.py)和[恢复预算](budget.py)。
+- TorchFT 的[训练回调](runner.py)、[分诊和会合](manager_ex.py)、[控制面投票与恢复确认](../../src/recovery.rs)、[弹性成员管理](../../src/recovery/elastic.rs)、[分片传输](transport.py)和[恢复预算](budget.py)。
 - 配套训练仓的 `tests/integration_tests/step_recovery.py`、`tests/integration_tests/step_recovery_probe.py`、`torchtitan_npu/extensions/torchft/backend/{hccl,uce}.py` 和 `docs/feature_guides/torchft_step_recovery.md`。
 - 固定版本的 [TorchNPU UCE 检查和修复分支](https://github.com/Ascend/pytorch/blob/54e365d3e3614299bccd17f06916544c3880c9fc/torch_npu/csrc/npu/Module.cpp#L726-L835)及[设备重启参数](https://github.com/Ascend/pytorch/blob/54e365d3e3614299bccd17f06916544c3880c9fc/torch_npu/npu/_recovery.py#L59-L85)。

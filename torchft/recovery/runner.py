@@ -97,6 +97,9 @@ class StepRecoveryRunner:
                 manager.rejoin_quorum_for_recovery(
                     plan, error, position if retry else None
                 )
+                if manager.current_step() > plan.state_step:
+                    # 缺席期间的提交属于健康组，不补做优化器更新或发布旧指标。
+                    return StepOutcome("HEALED_FORWARD", manager.current_step())
                 if retry:
                     continue
                 if plan.step_action == "CONTINUE_NEXT_STEP":

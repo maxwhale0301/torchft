@@ -521,7 +521,9 @@ impl LighthouseService for Arc<Lighthouse> {
             state.recovery.join(member, self.opt.min_replicas, ttl)?
         };
         let quorum = recovery::receive(rx).await?;
-        self.state.lock().await.prev_quorum = Some(quorum.clone());
+        if !quorum.detached {
+            self.state.lock().await.prev_quorum = Some(quorum.clone());
+        }
         Ok(Response::new(LighthouseQuorumResponse {
             quorum: Some(quorum),
         }))

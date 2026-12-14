@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from threading import Barrier, Event
 from time import sleep
-from typing import ClassVar
+from typing import Any, ClassVar
 from unittest.mock import patch
 
 import pytest
@@ -140,6 +140,10 @@ class RankState:
         self.lr_step = state.scheduler["epoch"]
         self.healed.append(state.step)
 
+    def restore_elastic_state(self, state):
+        self.restore_committed_state(state)
+        self.cursor = state.data.next_unit_index
+
     def mark_optimizer_update_started(self):
         assert self.manager.context.commit_authorized
 
@@ -173,6 +177,14 @@ class RankState:
 @pytest.fixture
 def ranks(request):
     groups = getattr(request, "param", 2)
+    options: dict[str, Any] = {}
+    if isinstance(groups, tuple):
+        groups, floor, steps = groups
+        options = {
+            "recovery_mode": "elastic",
+            "elastic_min_replicas": floor,
+            "final_step": steps,
+        }
     lighthouse = LighthouseServer("[::]:0", min_replicas=groups)
     stores = [
         TCPStore("127.0.0.1", 0, is_master=True, wait_for_workers=False)
@@ -200,6 +212,7 @@ def ranks(request):
                     timeout=TIMEOUT,
                     quorum_timeout=TIMEOUT,
                     init_sync=False,
+                    **options,
                 )
                 state = RankState(manager, group, rank)
                 state.runner = StepRecoveryRunner(manager, state)
@@ -264,6 +277,32 @@ def test_replica_names_sort_in_numeric_rank_order():
     assert [int(name.split(":")[0][5:]) for name in sorted(names)] == list(range(101))
 
 
+@pytest.mark.parametrize(
+    "mode,floor,final",
+    [
+        ("other", 1, 8),
+        ("elastic", 0, 8),
+        ("elastic", 3, 8),
+        ("elastic", 1, None),
+        ("elastic", 1, 0),
+    ],
+)
+def test_invalid_recovery_configuration_fails_before_rendezvous(mode, floor, final):
+    backend = GlooBackend()
+    with pytest.raises(ValueError, match="recovery mode|replica floor or final step"):
+        ManagerEx(
+            backend.pg,
+            backend=backend,
+            device=torch.device("cpu"),
+            run_id="config",
+            incarnation_id=1,
+            replica_index=0,
+            recovery_mode=mode,
+            elastic_min_replicas=floor,
+            final_step=final,
+        )
+
+
 @pytest.mark.parametrize("ranks", [3, 4], indirect=True)
 def test_initial_fanout_and_multiple_partial_writes(ranks):
     for s in ranks:
@@ -317,6 +356,9 @@ def test_partial_optimizer_write_heals_whole_group_and_retains_local_data(ranks)
         assert s.manager.backend.generations == [1, 2]
 
 
+@pytest.mark.parametrize(
+    "ranks", [2, (2, 1, 4)], ids=["synchronous", "elastic"], indirect=True
+)
 def test_lost_authorization_reply_finishes_original_update_once(ranks):
     # 在真实控制面签证后，仅丢失一个组的训练线程收到的回复。
     for s in ranks[2:]:
@@ -348,6 +390,9 @@ def test_lost_authorization_reply_finishes_original_update_once(ranks):
         assert not s.healed
 
 
+@pytest.mark.parametrize(
+    "ranks", [2, (2, 1, 4)], ids=["synchronous", "elastic"], indirect=True
+)
 def test_both_groups_partial_write_without_source_requires_restart(ranks):
     def train(s):
         def fail():
@@ -365,6 +410,9 @@ def test_both_groups_partial_write_without_source_requires_restart(ranks):
         assert s.manager.current_step() == 0
 
 
+@pytest.mark.parametrize(
+    "ranks", [2, (2, 1, 4)], ids=["synchronous", "elastic"], indirect=True
+)
 def test_fourth_consecutive_failure_is_terminal(ranks):
     target = ranks[1]
     compute = target.compute
@@ -389,6 +437,9 @@ def test_fourth_consecutive_failure_is_terminal(ranks):
     run_all(ranks, run)
 
 
+@pytest.mark.parametrize(
+    "ranks", [2, (2, 1, 4)], ids=["synchronous", "elastic"], indirect=True
+)
 def test_unknown_vote_cannot_be_replayed_or_publish(ranks):
     queried = Barrier(len(ranks), timeout=5)
 
@@ -541,5 +592,192 @@ def test_freeze_failure_after_authorization_cannot_publish_or_repeat(ranks):
             run_one(s)
         assert s.manager.backend.updates == 1
         assert s.logs == [] and s.lr_step == 1
+
+    run_all(ranks, train)
+
+
+@pytest.mark.parametrize(
+    "ranks,failed,phase",
+    [
+        ((2, 1, 6), 0, "pre"),
+        ((2, 1, 6), 1, "post"),
+        ((3, 2, 6), 1, "pre"),
+    ],
+    indirect=["ranks"],
+    ids=["pre-first", "post-last", "pre-middle"],
+)
+def test_elastic_survivors_commit_while_device_repairs(ranks, failed, phase):
+    # 修复必须等到健康组提交第 4 步，若仍阻塞在全员屏障就会超时。
+    progressed = Event()
+    groups = len(ranks) // 2
+
+    def train(s):
+        manager = s.manager
+        backend = manager.backend
+        broken = False
+        restarted = False
+        history = []
+
+        def inject():
+            nonlocal broken
+            if s.group == failed and s.rank == 1 and manager.current_step() == 1:
+                broken = True
+                s.weight.fill_(-40)
+                s.moment.fill_(-42)
+                raise DirtyStateError("injected dirty device")
+
+        def step():
+            history.append(
+                (
+                    manager.current_step(),
+                    manager.num_participants(),
+                    manager.participating_rank(),
+                )
+            )
+            s.compute()
+            if phase == "pre":
+                inject()
+
+        def update():
+            if phase == "post":
+                inject()
+            s.update()
+
+        def restart(error, timeout):
+            nonlocal broken, restarted
+            assert s.group == failed and not restarted
+            assert progressed.wait(min(4, timeout))
+            broken = False
+            restarted = True
+            return True
+
+        backend.is_device_healthy = lambda: not broken
+        backend.begin_device_recovery = lambda: None
+        backend.ack_stop_and_wait_device_ready = restart
+        while manager.current_step() < 6:
+            outcome = s.runner.run_step(
+                manager.current_step(), step, update, s.logs.append
+            )
+            if s.group != failed and outcome.committed_step == 4:
+                progressed.set()
+            manager.prepare_next_step()
+        assert restarted == (s.group == failed)
+        assert manager.num_participants() == groups
+        assert manager.participating_rank() == s.group
+        assert manager.published_step == s.cursor == s.lr_step == 6
+        assert manager.batches_committed() == groups * 6
+        assert s.weight.tolist() == [s.rank + 6] * 4
+        assert s.moment.tolist() == [12, 12]
+        if s.group == failed:
+            assert len(s.healed) == 1 and 4 <= s.healed[0] <= 6
+            assert s.logs == [1, *range(s.healed[0] + 1, 7)]
+            assert backend.generations == [1, 3]
+        else:
+            assert not s.healed
+            assert s.logs == list(range(1, 7))
+            assert (3, groups - 1, s.group - int(s.group > failed)) in history
+            assert backend.generations == [1, 2, 3]
+
+    run_all(ranks, train)
+
+
+@pytest.mark.parametrize(
+    "ranks", [(2, 2, 3), (2, 1, 1)], ids=["floor", "last"], indirect=True
+)
+def test_elastic_replica_floor_and_last_step_wait_for_ready(ranks):
+    def train(s):
+        def partial():
+            if s is ranks[0]:
+                s.moment.fill_(-2)
+                raise RuntimeError("partial write")
+            s.update()
+
+        s.runner.run_step(0, s.compute, partial, s.logs.append)
+        s.manager.prepare_next_step()
+        assert s.manager.published_step == s.lr_step == s.cursor == 1
+        assert s.manager.num_participants() == 2
+        assert s.moment.tolist() == [2, 2]
+        assert s.healed == ([1] if s.group == 0 else [])
+        assert s.manager.backend.generations == [1, 2]
+
+    run_all(ranks, train)
+
+
+@pytest.mark.parametrize("ranks", [(3, 2, 6)], indirect=True)
+def test_elastic_two_dirty_groups_return_at_different_commits(ranks):
+    progressed = Event()
+
+    def train(s):
+        manager = s.manager
+        broken = False
+
+        def update():
+            nonlocal broken
+            if manager.current_step() == 1 and s.group != 1 and s.rank == 0:
+                broken = s.group == 2
+                s.moment.fill_(-5)
+                raise RuntimeError("partial write")
+            s.update()
+
+        def restart(error, timeout):
+            nonlocal broken
+            assert s.group == 2 and progressed.wait(min(4, timeout))
+            broken = False
+            return True
+
+        # 组 0 先修好，与组 1 共同达到下限。组 2 必须等这两组再次提交后才报就绪。
+        manager.backend.is_device_healthy = lambda: not broken
+        manager.backend.begin_device_recovery = lambda: None
+        manager.backend.ack_stop_and_wait_device_ready = restart
+        while manager.current_step() < 6:
+            outcome = s.runner.run_step(
+                manager.current_step(), s.compute, update, s.logs.append
+            )
+            if outcome.committed_step == 4 and s.group == 0:
+                assert manager.num_participants() == 2
+                progressed.set()
+            manager.prepare_next_step()
+        assert manager.num_participants() == 3
+        assert manager.published_step == s.cursor == s.lr_step == 6
+        assert manager.batches_committed() == 18
+        assert s.weight.tolist() == [s.rank + 6] * 4
+        assert s.moment.tolist() == [12, 12]
+        if s.group == 2:
+            assert len(s.healed) == 1 and 4 <= s.healed[0] <= 6
+            assert s.logs == [1, *range(s.healed[0] + 1, 7)]
+            assert manager.backend.generations == [1, 3]
+        else:
+            assert s.healed == ([2] if s.group == 0 else [])
+            assert s.logs == list(range(1, 7))
+            assert manager.backend.generations == [1, 2, 3]
+
+    run_all(ranks, train)
+
+
+@pytest.mark.parametrize("ranks", [(2, 1, 8)], ids=["two-repairs"], indirect=True)
+def test_elastic_recovered_group_can_continue_after_its_donor_fails(ranks):
+    def train(s):
+        manager = s.manager
+
+        def compute():
+            s.compute()
+            # 先让组 0 离组。重新加入后的第一次表决前，上一版的唯一签发组 1 也发生污染。
+            generation = manager.backend.generations[-1]
+            if (generation, s.group, s.rank) in ((1, 0, 0), (3, 1, 0)):
+                s.weight.fill_(-73)
+                raise DirtyStateError("switch donor")
+
+        while manager.current_step() < 8:
+            s.runner.run_step(manager.current_step(), compute, s.update, s.logs.append)
+            manager.prepare_next_step()
+        assert s.lr_step == s.cursor == manager.published_step == 8
+        assert len(s.healed) == 1
+        assert s.weight.tolist() == [s.rank + 8] * 4
+        assert manager.backend.generations == (
+            [1, 3, 4, 5] if s.group == 0 else [1, 2, 3, 5]
+        )
+        with pytest.raises(RestartRequiredError, match="final"):
+            run_one(s)
+        assert s.lr_step == 8
 
     run_all(ranks, train)

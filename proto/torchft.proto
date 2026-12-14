@@ -57,6 +57,7 @@ message Quorum {
   StepIdentity attempt = 5;
   bool recovery_required = 6;
   uint64 elapsed_ms = 7;
+  bool detached = 8;
 }
 
 message LighthouseQuorumRequest {
@@ -118,6 +119,7 @@ message ManagerQuorumResponse {
   StepIdentity attempt = 16;
   bool recovery_required = 17;
   uint64 elapsed_ms = 18;
+  bool detached = 19;
 }
 
 message CheckpointMetadataRequest {
@@ -169,6 +171,19 @@ message RecoveryMember {
   bool rejoining = 9;
   uint64 replicas = 10;
   uint64 elapsed_ms = 11;
+  ElasticMembership elastic = 12;
+}
+
+// 仅 elastic/1 使用。启动仍要求全部成员到齐，缩容必须由原组显式声明。
+message ElasticMembership {
+  uint64 min_replicas = 1;
+  int64 final_step = 2;
+  enum Phase {
+    ACTIVE = 0;
+    REPAIRING = 1;
+    READY = 2;
+  }
+  Phase phase = 3;
 }
 
 message StepIdentity {

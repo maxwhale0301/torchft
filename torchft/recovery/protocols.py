@@ -163,6 +163,12 @@ class RecoveryStateAdapter(Protocol):
     def reset_transient_state(self) -> None: ...
 
 
+class ElasticStateAdapter(RecoveryStateAdapter, Protocol):
+    """仅弹性模式要求框架能够将本地数据流推进到最新发布步。"""
+
+    def restore_elastic_state(self, state: RecoveryState) -> None: ...
+
+
 class TransportRecoveryBackend(Protocol):
     PROTOCOL_VERSION: ClassVar[int]
 

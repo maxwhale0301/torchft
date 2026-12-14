@@ -1,8 +1,8 @@
-# 同步 Step 恢复协议 v1
+# Step 恢复协议 v1 与可选弹性恢复
 
-2026-12-14，Codex。
+2026-12-15，Codex。
 
-`torchft.recovery` 是可选入口，适用于进程仍存活、成员固定、各组分片相同的同步副本。副本数可取任意正整数。Lighthouse 的 `min_replicas` 和各 Manager 的 `min_replica_size` 都取本次作业的副本总数。单副本没有外部恢复源。普通 `torchft.Manager` 仍沿用原流程。请从同一份源码构建 Python wheel、PyO3 扩展和 Lighthouse，参见[源码安装](../../README.md#installing-from-source)。每次独立启动使用新的 run ID 或 incarnation ID。Lighthouse 只保存本次进程内的证书，丢失控制面时需要整组重启。
+`torchft.recovery` 是可选入口，适用于进程仍存活、各组分片相同的同步副本。默认 `synchronous` 固定全体成员。显式选择 `elastic` 后，故障组修复期间允许缩小参与集合。初始副本数可取任意正整数。Lighthouse 的 `min_replicas` 和各 Manager 的 `min_replica_size` 都取初始副本总数。单副本没有外部恢复源。普通 `torchft.Manager` 仍沿用原流程。请从同一份源码构建 Python wheel、PyO3 扩展和 Lighthouse，参见[源码安装](../../README.md#installing-from-source)。每次独立启动使用新的 run ID 或 incarnation ID。Lighthouse 只保存本次进程内的证书，丢失控制面时需要整组重启。
 
 在单机 8 卡上验证训练端时，按[Ascend 910B 实验清单](ascend_910b_8p_checklist.md)运行六种拓扑。清单列出逐步回滚与前滚判据、健康副本的等待位置，以及需要单独注入的 HCCL 和 UCE 场景。
 
@@ -47,6 +47,23 @@ def train_one(manager, runner, compute_and_seal, apply_update, publish_metrics):
 
 [传输层](transport.py) 复用 PGTransport 的分块收包。写入前核对会话、步号、证书、源 rank、代次、分片和别名布局。接收后校验内容，再恢复优化器引用、各组自己的数据位置与 RNG。所有参与者确认后才重新放行。要求目标 storage 可映射，拒绝不兼容的视图与布局。设备上的块校验用于发现传输差错，完整逐值比较仍需单独执行。
 
+## 允许健康组继续训练
+
+在上例的每个 `ManagerEx` 上增加 `recovery_mode="elastic", elastic_min_replicas=1, final_step=100`。将 100 换为作业最后一个提交的绝对步号。最少参与组数取 1 到初始副本数之间的整数，默认 1。各组仍需全员启动，使用相同的模式、下限和末步。弹性模式要求原生扩展的 `ELASTIC_RECOVERY_PROTOCOL_VERSION == 1` 和配套 Lighthouse。默认模式沿用原握手和适配器接口。混用模式或成员配置不一致会拒绝启动。
+
+1. 授权前的干净失败和授权回复丢失仍先走原决议路径。多个组参与时，需要替换状态或恢复设备的故障组显式报告 `REPAIRING` 并等待离组确认。Lighthouse 收齐原轮成员报告、确认决议和干净发布者后，按下限放行剩余组。单纯缺失心跳不会移除投票者。
+2. 票前拒绝时，活跃组从 K 重算完整下一批。票后部分更新时，活跃组保留已提交的 K+1。满足下限且尚有训练步时，本轮新离开的组即使很快就绪也会让健康组先计算。若低于下限则等待足够的组返回。
+3. 修复组以同一成员身份报 `READY`。Lighthouse 在提交边界把就绪组加入下一份成员表，绑定当时已发布的状态 M 和原证书。Manager 根据原签署组中可用的发布者分配 D2D。新进程组按现有成员重建，供源持有活跃参数直到分片传输、恢复及全员 ACK 完成。随后从 M+1 一起训练。最终提交必须等所有初始组就绪，才可保存和退出。
+
+框架还需实现以下约定。
+
+- 状态适配器实现 [ElasticStateAdapter](protocols.py) 的 `restore_elastic_state(state)`。它接收经传输层校验的目标状态，必须按绝对步号恢复模型、优化器、调度器及计数，并推进本地数据位置。同步启动和原步恢复仍使用 `restore_committed_state`。不得复制供源的本地游标或 RNG。
+- 每次计算按 `manager.num_participants()` 和 `manager.participating_rank()` 分配完整全局批量，逻辑序号可变，物理身份保持不变。各活跃组的工作量可能不相等。应按全局有效 token 数归一化，在本地累积完成后统一规约梯度，避免逐微批跨组同步。`batches_committed` 以初始组数计数，表示已提交的逻辑进度。
+- 训练循环使用 `outcome.committed_step` 更新绝对步号。跨步归队不会重放缺席期间的更新和指标。每次返回后调用 `prepare_next_step()`，包括末步。涉及所有组游标的存盘必须等全员参与。不得持有旧成员表跨步发起 collective。
+- 设备修复、就绪等待、通信重建和传输确认分别计时。就绪请求受 `quorum_timeout` 限制，恢复传输和 ACK 的 10 秒预算包含框架本地追赶。若无源、状态不符、等待超时或进程退出，交由外部重启。恢复期间没有新进程注册或换机调度。
+
+[Lighthouse 成员协商](../../src/recovery/elastic.rs)、[Manager 选源](../../src/manager.rs)和 [Python 重配与恢复](manager_ex.py)共同完成自动归队。8 卡实验及数值判据见[单机清单](ascend_910b_8p_checklist.md)。
+
 ## 本地验证
 
 在仓库根目录运行 Rust 测试。下面的 Python 命令在安装本仓 wheel 和 pytest 相关测试依赖后执行。从源码验证时须先按 README 构建与解释器匹配的开发扩展。需要本机回环通信。
@@ -60,4 +77,4 @@ cargo test --lib
 )
 ```
 
-[多 rank 用例](runner_test.py)使用真实 Rust 服务和 Gloo，覆盖同步重放、本地补完、跨组前滚、长步监听与终止路径。各框架还需在实际硬件上验证设备打断、重配、分片数值和耗时。
+[多 rank 用例](runner_test.py)使用真实 Rust 服务和 Gloo，覆盖同步重放、本地补完、跨组前滚、长步监听、离组后连续提交、动态归队、下限、末步与终止路径。各框架还需在实际硬件上验证设备打断、重配、分片数值和耗时。

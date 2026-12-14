@@ -395,6 +395,12 @@ impl ManagerService for Arc<Manager> {
             self.recovery.lock().await.joined(result);
         }
         let quorum = recovery::receive(rx).await?;
+        if quorum.detached {
+            return Ok(Response::new(ManagerQuorumResponse {
+                detached: true,
+                ..Default::default()
+            }));
+        }
         Ok(Response::new(compute_quorum_results(
             &self.replica_id,
             rank,
@@ -724,7 +730,21 @@ fn compute_quorum_results(
         })
         .collect();
 
-    if up_to_date_ranks.is_empty() {
+    // 已获全员 ACK 的接收者可以继续使用本地版本。没有 D2D 目标时不需要指定原证供体。
+    // 一旦有接收者，仍只允许在原证成员中选源。
+    let keep_local = all_recover_dst_replica_ranks.is_empty()
+        && participants.iter().all(|p| {
+            p.recovery.as_ref().is_some_and(|m| {
+                m.elastic.is_some()
+                    && m.source_ready
+                    && !m.dirty
+                    && quorum
+                        .commit_certificate
+                        .as_ref()
+                        .is_some_and(|c| c.target_step == p.step && c.commit_id == m.commit_id)
+            })
+        });
+    if up_to_date_ranks.is_empty() && !keep_local {
         return Err(Status::failed_precondition("no eligible recovery source"));
     }
     // This is a map of rank to the ranks that are recovering from that node.
@@ -767,6 +787,7 @@ fn compute_quorum_results(
         commit_certificate: quorum.commit_certificate.clone(),
         recovery_required: quorum.recovery_required,
         elapsed_ms: quorum.elapsed_ms,
+        detached: false,
         quorum_id: quorum.quorum_id,
         // address is used for looking up the checkpoint server address.
         recover_src_manager_address,

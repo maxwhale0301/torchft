@@ -4,7 +4,7 @@
 // This source code is licensed under the BSD-style license found in the
 // LICENSE file in the root directory of this source tree.
 
-//! 固定成员的同步 Step 协议。权威表和组内屏障都只在短临界区内修改。
+//! Step 提交协议。权威表和组内屏障都只在短临界区内修改。
 //! 等待方订阅同一轮的最终回执，RPC 取消不会撤回已作出的决定。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -20,6 +20,8 @@ use crate::torchftpb::{
     AuthorizeCommitRequest, CommitCertificate, CommitDecision, GroupResult, GroupStatus,
     ManagerQuorumRequest, Phase, Quorum, QuorumMember, RecoveryDone, RecoveryMember, StepIdentity,
 };
+
+mod elastic;
 
 pub(crate) type Receipt<T> = watch::Sender<Option<Result<T, Status>>>;
 pub(crate) type Reply<T> = watch::Receiver<Option<Result<T, Status>>>;
@@ -121,9 +123,10 @@ impl Round {
     }
 }
 
-// 一个 Lighthouse 作业代次只允许一组固定成员，epoch 由 Lighthouse 分配。
+// 一个 Lighthouse 作业代次只允许一份初始成员表，epoch 由 Lighthouse 分配。
 // 目标证书与原轮拒票分别索引。未命中时不能把 UNKNOWN 当作拒票。
 pub(crate) struct CommitStore {
+    elastic: Option<elastic::Membership>,
     arrivals: BTreeMap<String, QuorumMember>,
     joined: Receipt<Quorum>,
     active: Option<Round>,
@@ -134,6 +137,7 @@ pub(crate) struct CommitStore {
 impl Default for CommitStore {
     fn default() -> Self {
         Self {
+            elastic: None,
             arrivals: BTreeMap::new(),
             joined: pending(),
             active: None,
@@ -162,8 +166,7 @@ impl CommitStore {
         ttl: Duration,
     ) -> Result<Reply<Quorum>, Status> {
         let m = member(&p)?;
-        if m.protocol_version != "1"
-            || !m.supports_commit_certificate
+        if !m.supports_commit_certificate
             || m.replicas != count
             || count == 0
             || m.run_id.is_empty()
@@ -179,6 +182,18 @@ impl CommitStore {
         {
             return Err(invalid("unsupported L0 member, state or recovery budget"));
         }
+        let phase = self
+            .validate_mode(m, p.step, count)
+            .map_err(invalid)
+            .inspect_err(|err| {
+                // 启动协商失败时，同时唤醒已到达的对端，避免它只看到会合超时。
+                if self.active.is_none() && !self.arrivals.is_empty() {
+                    self.joined.send_replace(Some(Err(err.clone())));
+                }
+            })?;
+        if phase == elastic::Phase::Ready {
+            return self.ready(p, ttl).map_err(invalid);
+        }
         if let Some(r) = &self.active {
             let k = r.identity();
             if m.previous_epoch != k.attempt_epoch
@@ -186,7 +201,7 @@ impl CommitStore {
                 || m.run_id != k.run_id
                 || m.incarnation_id != k.incarnation_id
                 || p.world_size != r.quorum.participants[0].world_size
-                || (r.quorum.recovery_required && r.acks.len() != count as usize)
+                || (r.quorum.recovery_required && r.acks.len() != r.quorum.participants.len())
             {
                 return Err(invalid("foreign, stale or unreleased L0 quorum"));
             }
@@ -234,6 +249,9 @@ impl CommitStore {
         {
             return Err(invalid("conflicting duplicate quorum request"));
         }
+        if m.elastic.is_some() {
+            return self.arrive_elastic(p, phase, count, ttl).map_err(invalid);
+        }
         let rx = self.joined.subscribe();
         self.arrivals.insert(p.replica_id.clone(), p);
         if self.arrivals.len() == count as usize {
@@ -248,10 +266,19 @@ impl CommitStore {
         let participants: Vec<_> = std::mem::take(&mut self.arrivals).into_values().collect();
         let m = member(&participants[0])?;
         let base = participants[0].step;
-        let required = participants.iter().any(|p| {
-            let m = p.recovery.as_ref().unwrap();
-            m.rejoining || m.dirty
-        });
+        let changed = self.elastic.is_some()
+            && self.active.as_ref().is_some_and(|r| {
+                r.quorum
+                    .participants
+                    .iter()
+                    .map(|p| &p.replica_id)
+                    .ne(participants.iter().map(|p| &p.replica_id))
+            });
+        let required = changed
+            || participants.iter().any(|p| {
+                let m = p.recovery.as_ref().unwrap();
+                m.rejoining || m.dirty
+            });
         if !participants
             .iter()
             .any(|p| p.recovery.as_ref().unwrap().source_ready)
@@ -291,6 +318,7 @@ impl CommitStore {
             attempt: Some(attempt),
             recovery_required: required,
             elapsed_ms,
+            detached: false,
             commit_certificate: self.certificates.get(&base).map(|(_, cert)| cert.clone()),
         };
         self.active = Some(Round {
@@ -391,6 +419,14 @@ impl CommitStore {
     ) -> Result<Reply<CommitDecision>, Status> {
         let k = identity(&req.attempt)?;
         let round = self.current(k)?;
+        if req.vote_commit
+            && self
+                .elastic
+                .as_ref()
+                .is_some_and(|job| k.base_step >= job.final_step)
+        {
+            return Err(invalid("cannot commit beyond the elastic final step"));
+        }
         if !round.includes(&req.group_id)
             || (round.quorum.recovery_required
                 && round.acks.len() != round.quorum.participants.len())
@@ -556,6 +592,13 @@ impl GroupState {
     }
 
     pub(crate) fn joined(&mut self, result: Result<Quorum, Status>) {
+        // 同一故障需要先报离组、再报就绪。保留原 attempt 及组内 FAILED 结果。
+        if result.as_ref().is_ok_and(|q| q.detached) {
+            self.quorum.send_replace(Some(result));
+            self.quorum = pending();
+            self.joining.clear();
+            return;
+        }
         let attempt = result.as_ref().ok().and_then(|q| q.attempt.clone());
         self.quorum.send_replace(Some(result));
         if let Some(k) = attempt {
@@ -732,6 +775,7 @@ mod tests {
                 rejoining: previous != 0,
                 replicas: 2,
                 elapsed_ms: 0,
+                elastic: None,
             }),
             ..Default::default()
         }
@@ -756,6 +800,144 @@ mod tests {
             vote_commit: yes,
             ..Default::default()
         }
+    }
+
+    fn elastic_member(id: &str, previous: i64, phase: elastic::Phase) -> QuorumMember {
+        let mut p = replica(id, previous, 0, "baseline", phase != elastic::Phase::Active);
+        let m = p.recovery.as_mut().unwrap();
+        m.protocol_version = "elastic/1".into();
+        m.elastic = Some(crate::torchftpb::ElasticMembership {
+            min_replicas: 1,
+            final_step: 6,
+            phase: phase as i32,
+        });
+        p
+    }
+
+    #[tokio::test]
+    async fn elastic_negotiation_rejects_mixed_protocol_and_configuration() {
+        use elastic::Phase::Active;
+        for reverse in [false, true] {
+            let mut store = CommitStore::default();
+            let mut first = elastic_member("a", 0, Active);
+            let mut last = replica("b", 0, 0, "baseline", false);
+            if reverse {
+                std::mem::swap(&mut first, &mut last);
+            }
+            let rx = store.join(first, 2, TIMEOUT).unwrap();
+            assert!(store.join(last, 2, TIMEOUT).is_err());
+            assert!(receive(rx).await.is_err());
+        }
+        for (min, end) in [(0, 6), (2, 6), (1, 7), (3, 6)] {
+            let mut store = CommitStore::default();
+            let mut b = elastic_member("b", 0, Active);
+            let spec = b.recovery.as_mut().unwrap().elastic.as_mut().unwrap();
+            spec.min_replicas = min;
+            spec.final_step = end;
+            let rx = store
+                .join(elastic_member("a", 0, Active), 2, TIMEOUT)
+                .unwrap();
+            assert!(store.join(b, 2, TIMEOUT).is_err());
+            assert!(receive(rx).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn elastic_early_ready_is_fenced_until_a_new_committed_boundary() {
+        use elastic::Phase::{Active, Ready, Repairing};
+        let mut store = CommitStore::default();
+        let initial = store
+            .join(elastic_member("a", 0, Active), 2, TIMEOUT)
+            .unwrap();
+        assert!(initial.borrow().is_none());
+        let _ = store
+            .join(elastic_member("b", 0, Active), 2, TIMEOUT)
+            .unwrap();
+        let key = receive(initial).await.unwrap().attempt.unwrap();
+        let departing = elastic_member("a", 1, Repairing);
+        assert!(store.join(departing.clone(), 2, TIMEOUT).is_err());
+        let _ = store.vote(&vote(&key, "a", false), TIMEOUT).unwrap();
+        let ready = elastic_member("a", 1, Ready);
+        assert!(store.join(ready.clone(), 2, TIMEOUT).is_err());
+        let ack = store.join(departing, 2, TIMEOUT).unwrap();
+        assert!(receive(ack).await.unwrap().detached);
+        let mut foreign = ready.clone();
+        foreign.address = "another process".into();
+        assert!(store.join(foreign, 2, TIMEOUT).is_err());
+        let mut stale = ready.clone();
+        stale.recovery.as_mut().unwrap().previous_epoch = 0;
+        assert!(store.join(stale, 2, TIMEOUT).is_err());
+        let waiting = store.join(ready.clone(), 2, TIMEOUT).unwrap();
+        let next = store
+            .join(elastic_member("b", 1, Active), 2, TIMEOUT)
+            .unwrap();
+        let reduced = receive(next).await.unwrap();
+        assert_eq!(reduced.participants.len(), 1);
+        assert_eq!(reduced.participants[0].replica_id, "b");
+        assert!(reduced.recovery_required && waiting.borrow().is_none());
+        let key = reduced.attempt.unwrap();
+        assert!(store.vote(&vote(&key, "b", true), TIMEOUT).is_err());
+        let mut done = RecoveryDone {
+            attempt: Some(key.clone()),
+            group_id: "a".into(),
+            state_id: "baseline".into(),
+        };
+        assert!(store.ack(&done).is_err());
+        done.group_id = "b".into();
+        receive(store.ack(&done).unwrap()).await.unwrap();
+        assert!(store.vote(&vote(&key, "a", true), TIMEOUT).is_err());
+        let votes = store.vote(&vote(&key, "b", true), TIMEOUT).unwrap();
+        let cert = receive(votes).await.unwrap().certificate.unwrap();
+        assert_eq!(cert.member_set, ["b"]);
+        let mut published = elastic_member("b", 2, Active);
+        published.step = 1;
+        let m = published.recovery.as_mut().unwrap();
+        m.commit_id.clone_from(&cert.commit_id);
+        m.rejoining = false;
+        let joined = store.join(published, 2, TIMEOUT).unwrap();
+        let restored = receive(waiting).await.unwrap();
+        assert_eq!(restored, receive(joined).await.unwrap());
+        assert_eq!(restored.commit_certificate, Some(cert));
+        assert_eq!(restored.quorum_id, 3);
+        assert!(restored.recovery_required);
+        assert_eq!(restored.participants[0].step, 1);
+        assert!(member(&restored.participants[0]).unwrap().dirty);
+        assert!(store.join(ready, 2, TIMEOUT).is_err());
+    }
+
+    #[tokio::test]
+    async fn elastic_unannounced_absence_cannot_shrink_or_supply_state() {
+        use elastic::Phase::{Active, Ready, Repairing};
+        let mut store = CommitStore::default();
+        let first = store
+            .join(elastic_member("a", 0, Active), 2, TIMEOUT)
+            .unwrap();
+        let _ = store
+            .join(elastic_member("b", 0, Active), 2, TIMEOUT)
+            .unwrap();
+        let key = receive(first).await.unwrap().attempt.unwrap();
+        store.tick(&HashMap::new(), TIMEOUT);
+        assert!(store.lookup(&key).vote_closed);
+        let _ = store
+            .join(elastic_member("a", 1, Repairing), 2, TIMEOUT)
+            .unwrap();
+        let rx = store
+            .join(elastic_member("a", 1, Ready), 2, TIMEOUT)
+            .unwrap();
+        assert!(rx.borrow().is_none());
+        assert!(
+            store
+                .join(elastic_member("b", 1, Repairing), 2, TIMEOUT)
+                .is_err()
+        );
+        assert!(
+            receive(rx)
+                .await
+                .unwrap_err()
+                .message()
+                .contains("no published")
+        );
+        assert!(store.certificates.is_empty());
     }
 
     #[tokio::test]

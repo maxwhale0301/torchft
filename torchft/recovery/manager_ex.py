@@ -4,7 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""固定成员、同步授权的 L0 Manager。普通 Manager 不加载本模块。"""
+"""按当前成员同步授权的 L0 Manager。普通 Manager 不加载本模块。"""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ import logging
 from concurrent.futures import Future
 from datetime import timedelta
 from time import monotonic, monotonic_ns
-from typing import Any
+from typing import Any, cast, Literal
 
 import torch
 from torchft import _torchft as native
@@ -29,6 +29,7 @@ from .exceptions import (
 from .protocols import (
     AttemptContext,
     check_protocol,
+    ElasticStateAdapter,
     Failure,
     FailureKind,
     PROTOCOL_VERSION,
@@ -65,6 +66,9 @@ class ManagerEx(Manager):
         min_replica_size: int = 2,
         max_consecutive: int = 3,
         init_sync: bool = True,
+        recovery_mode: Literal["synchronous", "elastic"] = "synchronous",
+        elastic_min_replicas: int = 1,
+        final_step: int | None = None,
         **kwargs: Any,
     ) -> None:
         if getattr(native, "RECOVERY_PROTOCOL_VERSION", None) != PROTOCOL_VERSION:
@@ -73,7 +77,24 @@ class ManagerEx(Manager):
         if not run_id.strip() or incarnation_id < 0 or not 0 <= max_consecutive <= 3:
             raise ValueError("invalid run_id, incarnation_id or retry limit")
         if not 0 <= replica_index < min_replica_size:
-            raise ValueError("L0 replica index must belong to the synchronous job")
+            raise ValueError("L0 replica index must belong to the initial job")
+        if recovery_mode not in ("synchronous", "elastic"):
+            raise ValueError("unknown L0 recovery mode")
+        self.recovery_mode = recovery_mode
+        self._elastic: tuple[int, int] | None = None
+        if recovery_mode == "elastic":
+            if getattr(native, "ELASTIC_RECOVERY_PROTOCOL_VERSION", None) != 1:
+                raise RuntimeError(
+                    "elastic recovery requires matching torchft native support"
+                )
+            if (
+                not 1 <= elastic_min_replicas <= min_replica_size
+                or final_step is None
+                or final_step < 1
+            ):
+                raise ValueError("invalid elastic replica floor or final step")
+            self._elastic = (elastic_min_replicas, final_step)
+        self._job_members: list[str] = []
         self.backend = backend
         self.run_id = run_id
         self.incarnation_id = incarnation_id
@@ -114,6 +135,8 @@ class ManagerEx(Manager):
 
     def bind(self, adapter: RecoveryStateAdapter) -> None:
         check_protocol(adapter, RecoveryStateAdapter)
+        if self._elastic:
+            check_protocol(adapter, ElasticStateAdapter)
         if hasattr(self, "adapter"):
             raise ValueError("a recovery adapter is already bound")
         self.adapter = adapter
@@ -208,7 +231,7 @@ class ManagerEx(Manager):
             or (cert.base_step, cert.target_step) != (step - 1, step)
             or cert.commit_id != commit_id
             or cert.certificate_id != f"lighthouse/{commit_id}"
-            or cert.member_set != self._members
+            or not self._valid_members(cert.member_set, fixed=current)
             or (
                 current
                 and (cert.attempt_epoch, cert.quorum_id)
@@ -217,11 +240,85 @@ class ManagerEx(Manager):
         ):
             raise RestartRequiredError("stale or invalid commit certificate")
 
-    def _rendezvous(self, plan: RecoveryPlan | None, position=None) -> None:
+    def _valid_members(self, members: list[str], *, fixed: bool) -> bool:
+        if fixed or not self._elastic:
+            return members == self._members
+        # 历史证书保留原签发组，允许与当前组不同，禁止陌生进程或重复成员。
+        return (
+            self._elastic[0] <= len(members) <= self._min_replica_size
+            and members == sorted(set(members))
+            and set(members).issubset(self._job_members)
+        )
+
+    def _check_membership(self, q: native.QuorumResult) -> None:
+        size = len(q.replica_ids)
+        if not self._job_members:
+            if [s.split(":")[0] for s in q.replica_ids] != [
+                _replica_name(i, self._min_replica_size)
+                for i in range(self._min_replica_size)
+            ]:
+                raise RestartRequiredError("inconsistent initial L0 membership")
+            self._job_members = list(q.replica_ids)
+        elif not self._valid_members(q.replica_ids, fixed=False):
+            raise RestartRequiredError("inconsistent L0 membership")
+        if (
+            size != q.replica_world_size
+            or not 0 <= q.replica_rank < size
+            or q.replica_ids[q.replica_rank] != self._job_members[self.replica_index]
+            or len(q.reconfigure_handles) != size
+            or len(set(q.reconfigure_handles)) != size
+            or any(not handle for handle in q.reconfigure_handles)
+            or (
+                q.replica_ids != self._members
+                and self._members
+                and not q.recovery_required
+            )
+            or (
+                self._elastic
+                and q.max_step == self._elastic[1]
+                and size != self._min_replica_size
+            )
+        ):
+            raise RestartRequiredError("inconsistent L0 membership or handles")
+
+    def _request_quorum(
+        self,
+        step: int,
+        state_id: str,
+        *,
+        dirty: bool,
+        rejoining: bool,
+        phase: str = "ACTIVE",
+    ) -> native.QuorumResult:
+        # 同步模式不向旧版原生扩展传入新参数。
+        options: dict[str, Any] = {}
+        if self._elastic:
+            options["elastic"] = (*self._elastic, phase)
+        budget = self._budget if phase != "READY" else None
+        return self._client.recovery_quorum(
+            self._group_rank,
+            step,
+            self._pg.get_reconfigure_handle(),
+            budget.timeout() if budget else self._quorum_timeout,
+            run_id=self.run_id,
+            incarnation_id=self.incarnation_id,
+            previous_epoch=self._epoch,
+            commit_id=state_id,
+            replicas=self._min_replica_size,
+            dirty=dirty,
+            source_ready=not dirty,
+            rejoining=rejoining,
+            elapsed_ms=budget.elapsed_ms if budget else 0,
+            **options,
+        )
+
+    def _rendezvous(
+        self, plan: RecoveryPlan | None, position=None, *, returning: bool = False
+    ) -> None:
         step = plan.state_step if plan else self._step
         state_id = plan.commit_id if plan else self.committed_id
         bootstrap = self._epoch == 0
-        dirty = (
+        dirty = returning or (
             plan.dirty
             if plan
             else (bootstrap and self._init_sync and self.replica_index != 0)
@@ -235,41 +332,36 @@ class ManagerEx(Manager):
             logger.info(
                 "L0 rejoin plan=%s monotonic_ns=%d", plan.plan_id, monotonic_ns()
             )
-        q = self._client.recovery_quorum(
-            self._group_rank,
+        q = self._request_quorum(
             step,
-            self._pg.get_reconfigure_handle(),
-            budget.timeout() if budget else self._quorum_timeout,
-            run_id=self.run_id,
-            incarnation_id=self.incarnation_id,
-            previous_epoch=self._epoch,
-            commit_id=state_id,
-            replicas=self._min_replica_size,
+            state_id,
             dirty=dirty,
-            source_ready=not dirty,
             rejoining=plan is not None,
-            elapsed_ms=budget.elapsed_ms if budget else 0,
+            phase="READY" if returning else "ACTIVE",
         )
+        if returning:
+            if not self._elastic or not step <= q.max_step <= self._elastic[1]:
+                raise RestartRequiredError("invalid elastic recovery target")
+            if q.max_step > step:
+                if q.commit_certificate is None:
+                    raise RestartRequiredError(
+                        "missing certificate for elastic advance"
+                    )
+                step, state_id = q.max_step, q.commit_certificate.commit_id
+                position = None
+            # 离组期间不占用健康组传输预算。收到新成员表后再为重配和 D2D 计时。
+            budget = RecoveryBudget()
+        self._check_membership(q)
         key = q.attempt
         if (
             key is None
             or key.run_id != self.run_id
             or key.incarnation_id != self.incarnation_id
             or key.base_step != step
-            or key.attempt_epoch != self._epoch + 1
+            or key.attempt_epoch <= self._epoch
+            or (not returning and key.attempt_epoch != self._epoch + 1)
             or key.quorum_id != q.quorum_id
             or q.max_step != step
-            or q.replica_world_size != self._min_replica_size
-            or q.replica_rank != self.replica_index
-            or [s.split(":")[0] for s in q.replica_ids]
-            != [
-                _replica_name(i, self._min_replica_size)
-                for i in range(self._min_replica_size)
-            ]
-            or (self._members and q.replica_ids != self._members)
-            or len(q.reconfigure_handles) != self._min_replica_size
-            or len(set(q.reconfigure_handles)) != self._min_replica_size
-            or any(not handle for handle in q.reconfigure_handles)
             or dirty != q.heal
             or (plan and not q.recovery_required)
             or (
@@ -287,6 +379,14 @@ class ManagerEx(Manager):
             raise RestartRequiredError(
                 "inconsistent L0 membership, step or heal assignment"
             )
+        if self._elastic and q.replica_ids != self._members:
+            logger.info(
+                "L0 elastic step=%d participants=%s rank=%d returning=%s",
+                step,
+                q.replica_ids,
+                q.replica_rank,
+                returning,
+            )
         self._members = q.replica_ids
         cert = q.commit_certificate
         if state_id != self._baseline_id:
@@ -295,6 +395,11 @@ class ManagerEx(Manager):
             if cert is None:
                 raise RestartRequiredError("missing certificate for recovery state")
             self._validate_certificate(cert, step, state_id, current=False)
+            if self._elastic and not (
+                0 < cert.attempt_epoch < key.attempt_epoch
+                and 0 < cert.quorum_id <= q.quorum_id
+            ):
+                raise RestartRequiredError("invalid elastic certificate generation")
         elif cert is not None:
             raise RestartRequiredError("unexpected certificate for baseline")
         if q.recovery_required and not bootstrap:
@@ -340,7 +445,7 @@ class ManagerEx(Manager):
             if plan and plan.step_action != "FINISH_LOCAL":
                 self.adapter.reset_transient_state()
             if q.heal or q.recover_dst_replica_ranks:
-                self._transfer(q, step, state_id, cert, budget)
+                self._transfer(q, step, state_id, cert, budget, returning=returning)
             if position is not None:
                 self.adapter.restore_data_position(position)
             if (
@@ -387,6 +492,8 @@ class ManagerEx(Manager):
         state_id: str,
         cert: native.CommitCertificate | None,
         budget: RecoveryBudget,
+        *,
+        returning: bool = False,
     ) -> None:
         source = q.recover_src_replica_rank if q.heal else q.replica_rank
         if source is None or source not in range(len(self._members)):
@@ -412,7 +519,15 @@ class ManagerEx(Manager):
             state = self._transport.receive_state(
                 source, meta, self.adapter.capture_state("target"), budget
             )
-            self.adapter.restore_committed_state(state)
+            if (
+                self._elastic
+                and state.manager["batches_committed"] != step * self._min_replica_size
+            ):
+                raise RestartRequiredError("inconsistent elastic batch progress")
+            if returning and step > self._step:
+                cast(ElasticStateAdapter, self.adapter).restore_elastic_state(state)
+            else:
+                self.adapter.restore_committed_state(state)
             self._step = step
             self.committed_id = state_id
             self._batches_committed = state.manager["batches_committed"]
@@ -426,6 +541,8 @@ class ManagerEx(Manager):
             self._transport.send_state(q.recover_dst_replica_ranks, meta, state, budget)
 
     def begin_attempt(self) -> AttemptContext:
+        if self._elastic and self._step >= self._elastic[1]:
+            raise RestartRequiredError("cannot train beyond the elastic final step")
         self._attempt_id += 1
         self._decision = None
         self._notified = None
@@ -544,7 +661,10 @@ class ManagerEx(Manager):
             raise RestartRequiredError("conflicting progress counters")
         self._published = False
         self._step = ctx.step + 1
-        self._batches_committed = ctx.base_batches + ctx.participants
+        # 弹性缩容只改变工作分配，每步仍消耗初始全局批量。
+        self._batches_committed = ctx.base_batches + (
+            self._min_replica_size if self._elastic else ctx.participants
+        )
         self.committed_id = ctx.commit_id
         self._freeze()
         self._client.sync_group_failure(
@@ -700,6 +820,23 @@ class ManagerEx(Manager):
         self, plan: RecoveryPlan, error: Exception, position=None
     ) -> None:
         assert self._budget is not None
+        detach = (
+            self._elastic is not None
+            and self.context.participants > 1
+            and (plan.dirty or plan.need_device_recovery)
+        )
+        if detach:
+            self._published = False
+            ack = self._request_quorum(
+                plan.state_step,
+                plan.commit_id,
+                dirty=True,
+                rejoining=True,
+                phase="REPAIRING",
+            )
+            if not ack.detached or ack.attempt is not None:
+                raise RestartRequiredError("elastic departure was not acknowledged")
+            logger.info("L0 elastic detached plan=%s", plan.plan_id)
         if plan.need_device_recovery:
             self.backend.begin_device_recovery()
             if not self.backend.ack_stop_and_wait_device_ready(
@@ -714,11 +851,13 @@ class ManagerEx(Manager):
             int((ready - self._budget.origin) * 1000),
             int(ready * 1e9),
         )
-        self._rendezvous(plan, position)
+        self._rendezvous(plan, position, returning=detach)
         self._prepared_quorum_step = self._step
-        if self._step != plan.state_step:
+        if self._step != plan.state_step and not (
+            detach and self._step > plan.state_step
+        ):
             raise RestartRequiredError("unexpected recovery receipt")
-        if plan.step_action == "CONTINUE_NEXT_STEP":
+        if self._step > self.context.step:
             self.consecutive_failures = 0
         self._budget = None
 

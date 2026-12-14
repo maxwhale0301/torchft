@@ -9,6 +9,7 @@ from datetime import timedelta
 from typing import Hashable, List, Optional
 
 RECOVERY_PROTOCOL_VERSION: int
+ELASTIC_RECOVERY_PROTOCOL_VERSION: int
 
 class StepIdentity:
     run_id: str
@@ -74,6 +75,7 @@ class ManagerClient:
         source_ready: bool,
         rejoining: bool,
         elapsed_ms: int,
+        elastic: tuple[int, int, str] | None = ...,
     ) -> QuorumResult: ...
     def authorize_commit(
         self,
@@ -122,6 +124,7 @@ class QuorumResult:
     commit_certificate: Optional[CommitCertificate]
     recovery_required: bool
     elapsed_ms: int
+    detached: bool
     quorum_id: int
     replica_rank: int
     replica_world_size: int

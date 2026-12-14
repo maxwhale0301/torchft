@@ -179,7 +179,7 @@ pip install -e '.[dev]'
 
 ## Usage
 
-For the opt-in synchronous step recovery API, see [the integration guide](torchft/recovery/README.md).
+For synchronous step recovery and optional elastic recovery, see [the integration guide](torchft/recovery/README.md).
 It requires a matching native extension and Lighthouse from this source tree.
 
 ### Lighthouse
