@@ -13,7 +13,7 @@ from typing import Callable
 
 from .exceptions import RestartRequiredError, VoteRejected
 from .manager_ex import ManagerEx
-from .protocols import RecoveryStateAdapter, StepOutcome
+from .protocols import check_callback, RecoveryStateAdapter, StepOutcome
 
 
 logger = logging.getLogger(__name__)
@@ -44,6 +44,10 @@ class StepRecoveryRunner:
         on_commit: Callable[[int], None],
     ) -> StepOutcome:
         try:
+            # 三个回调作为一个整体绑定。不能到已授权写入或已发布后才发现签名不兼容。
+            check_callback("step_fn", step_fn, 0)
+            check_callback("optimizer_step_fn", optimizer_step_fn, 0)
+            check_callback("on_commit", on_commit, 1)
             return self._run(step, step_fn, optimizer_step_fn, on_commit)
         except BaseException as error:
             self.manager.terminate()

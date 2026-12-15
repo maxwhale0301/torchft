@@ -8,7 +8,7 @@
 
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 from torchft.recovery import (
@@ -16,6 +16,7 @@ from torchft.recovery import (
     RecoveryState,
     RecoveryStateAdapter,
     RestartRequiredError,
+    StepRecoveryRunner,
     TransportRecoveryBackend,
 )
 from torchft.recovery.budget import RecoveryBudget
@@ -33,6 +34,49 @@ def test_missing_methods_wrong_signature_and_stale_version_are_rejected(contract
     instance.begin_attempt = lambda x, y: None
     with pytest.raises(TypeError, match="begin_attempt"):
         check_protocol(instance, contract)
+
+
+@pytest.mark.parametrize(
+    "slot",
+    [
+        "capture_state",
+        "restore_data_position",
+        "mark_optimizer_update_started",
+        "reset_transient_state",
+        "freeze_committed_state_bundle",
+    ],
+)
+def test_each_state_binding_is_checked_before_use(slot):
+    adapter = Mock(spec=RecoveryStateAdapter)
+    adapter.PROTOCOL_VERSION = 1
+    check_protocol(adapter, RecoveryStateAdapter)
+    setattr(adapter, slot, None)
+    with pytest.raises(TypeError, match=slot):
+        check_protocol(adapter, RecoveryStateAdapter)
+
+
+@pytest.mark.parametrize("slot", ["step_fn", "optimizer_step_fn", "on_commit"])
+@pytest.mark.parametrize("kind", ["arity", "coroutine", "generator"])
+def test_incompatible_callbacks_cannot_enter_an_attempt(slot, kind):
+    async def asynchronous(*args):
+        pass
+
+    def generator(*args):
+        yield
+
+    manager = Mock()
+    runner = StepRecoveryRunner(manager, Mock())
+    callbacks = {"step_fn": Mock(), "optimizer_step_fn": Mock(), "on_commit": Mock()}
+    callbacks[slot] = {
+        "arity": lambda x, y: None,
+        "coroutine": asynchronous,
+        "generator": generator,
+    }[kind]
+    with pytest.raises(RestartRequiredError, match=slot):
+        runner.run_step(0, **callbacks)
+    manager.terminate.assert_called_once_with()
+    manager.hold_before_step.assert_not_called()
+    manager.should_commit.assert_not_called()
 
 
 def test_snapshot_rejects_foreign_cursor_and_inconsistent_versions():

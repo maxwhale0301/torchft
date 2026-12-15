@@ -72,6 +72,7 @@ struct State {
 
 pub struct Lighthouse {
     state: Mutex<State>,
+    recovery_clock: Instant,
     opt: LighthouseOpt,
     listener: Mutex<Option<tokio::net::TcpListener>>,
     local_addr: SocketAddr,
@@ -288,6 +289,7 @@ impl Lighthouse {
                 heartbeats: HashMap::new(),
                 recovery: recovery::CommitStore::default(),
             }),
+            recovery_clock: Instant::now(),
             opt,
             local_addr: listener.local_addr()?,
             listener: Mutex::new(Some(listener)),
@@ -502,10 +504,13 @@ impl LighthouseService for Arc<Lighthouse> {
         &self,
         request: Request<LighthouseQuorumRequest>,
     ) -> Result<Response<LighthouseQuorumResponse>, Status> {
+        // 用同一服务的单调时钟比较两侧到达时间。取锁前记录，不能用排队后的回包时间代替。
+        let received_ns = self.recovery_clock.elapsed().as_nanos();
         let member = request
             .into_inner()
             .requester
             .ok_or_else(|| Status::invalid_argument("missing member"))?;
+        let group = member.replica_id.clone();
         let rx = {
             let mut state = self.state.lock().await;
             if !state.participants.is_empty()
@@ -521,6 +526,18 @@ impl LighthouseService for Arc<Lighthouse> {
             state.recovery.join(member, self.opt.min_replicas, ttl)?
         };
         let quorum = recovery::receive(rx).await?;
+        if let Some(key) = quorum.attempt.as_ref().filter(|_| quorum.recovery_required) {
+            info!(
+                "L0 rendezvous run={} incarnation={} epoch={} quorum={} step={} group={} server_arrival_ns={}",
+                key.run_id,
+                key.incarnation_id,
+                key.attempt_epoch,
+                key.quorum_id,
+                key.base_step,
+                group,
+                received_ns
+            );
+        }
         if !quorum.detached {
             self.state.lock().await.prev_quorum = Some(quorum.clone());
         }

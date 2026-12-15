@@ -349,11 +349,19 @@ impl CommitStore {
     }
 
     pub(crate) fn lookup(&self, key: &StepIdentity) -> CommitDecision {
+        // 证书按目标步索引，但对账必须匹配原轮。重做成功不能让旧轮的拒票变成授权。
         let certificate = self
             .certificates
             .get(&key.base_step.saturating_add(1))
             .map(|(_, cert)| cert)
-            .filter(|cert| cert.run_id == key.run_id && cert.incarnation_id == key.incarnation_id)
+            .filter(|cert| {
+                cert.run_id == key.run_id
+                    && cert.incarnation_id == key.incarnation_id
+                    && cert.base_step == key.base_step
+                    && cert.attempt_epoch == key.attempt_epoch
+                    && cert.quorum_id == key.quorum_id
+                    && cert.commit_id == key.commit_id
+            })
             .cloned();
         let vote_closed = certificate.is_some()
             || self
@@ -1026,6 +1034,22 @@ mod tests {
         let _ = store.ack(&ack).unwrap();
         receive(first).await.unwrap();
         assert!(store.vote(&vote(&next, "a", true), TIMEOUT).is_ok());
+        let signed = store.vote(&vote(&next, "b", true), TIMEOUT).unwrap();
+        let cert = receive(signed).await.unwrap().certificate.unwrap();
+        assert_eq!(store.lookup(&next).certificate, Some(cert));
+        // 同一目标步第二次尝试已获授权，第一次尝试仍然只可查到自己的拒票。
+        let rejected = store.lookup(&k);
+        assert!(rejected.vote_closed && rejected.certificate.is_none());
+        assert!(!store.lookup(&wrong).vote_closed);
+        let mut foreign = next.clone();
+        foreign.commit_id.push_str("-other");
+        assert!(!store.lookup(&foreign).vote_closed);
+        let mut stale = next.clone();
+        stale.quorum_id -= 1;
+        assert!(!store.lookup(&stale).vote_closed);
+        let mut unrelated = next.clone();
+        unrelated.attempt_epoch += 1;
+        assert!(!store.lookup(&unrelated).vote_closed);
     }
 
     #[tokio::test]

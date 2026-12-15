@@ -43,7 +43,13 @@ def train_one(manager, runner, compute_and_seal, apply_update, publish_metrics):
 
 ## 决议与传输
 
+`ManagerEx` 校验后端和适配器的版本与方法签名。Runner 在开步前一次校验 `step_fn()`、`optimizer_step_fn()`、`on_commit(committed_step)`。三者必须能够按相应的位置参数同步调用。协程和生成器不能作为这些回调。
+
 [Runner](runner.py) 每次尝试只投一次票。授权前干净失败重放本地数据，脏失败先恢复已提交的 K。丢失回复先查原轮证书，授权后只有封存输入和本地进度都可信时才能本地补完。部分写入从健康组接收已发布的 K+1。无源、判定未知、恢复超时、恢复期间再次出错或超过连续重试上限均退出。
+
+[原轮查证](../../src/recovery.rs)按完整 `StepIdentity` 校验作业、重启代次、基步、尝试代次、quorum 和提交 ID。即使同一目标步已在下一轮成功，旧轮查询仍只能读到自己的原裁决。缺失证据返回未决。仅替换 Python 文件无法更新 Rust 的查询逻辑。
+
+`L0 T1` 记录错误类型和首错时间，`L0 T2` 记录组内退出及聚合结果。保留 Lighthouse 的 info 日志。`L0 rendezvous` 的 `server_arrival_ns` 记录各组请求进入同一服务的相对时刻，在会合返回时打印。可按作业、代次和步号比较两侧到达时间，不能跨服务实例相减或直接与客户端时钟相减。见[单机计时口径](ascend_910b_8p_checklist.md#5-记录时延和交付证据)。
 
 [传输层](transport.py) 复用 PGTransport 的分块收包。写入前核对会话、步号、证书、源 rank、代次、分片和别名布局。接收后校验内容，再恢复优化器引用、各组自己的数据位置与 RNG。所有参与者确认后才重新放行。要求目标 storage 可映射，拒绝不兼容的视图与布局。设备上的块校验用于发现传输差错，完整逐值比较仍需单独执行。
 

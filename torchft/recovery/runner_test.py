@@ -237,9 +237,10 @@ def run_one(s):
 
 
 @pytest.mark.parametrize("dirty", [False, True], ids=["clean", "same_step_dirty"])
-def test_pre_failure_replays_local_data_without_skipping_lr(ranks, dirty):
+def test_pre_failure_replays_local_data_without_skipping_lr(ranks, dirty, caplog):
     target = ranks[-1]
     compute = target.compute
+    attempts = []
     # 设备判定本次通信可重用，不能抹掉适配器显式报告的持久状态污染。
     target.manager.backend.classify_error = lambda error: (
         FailureKind.DEVICE_ERROR,
@@ -247,6 +248,7 @@ def test_pre_failure_replays_local_data_without_skipping_lr(ranks, dirty):
     )
 
     def fail_once():
+        attempts.append(target.manager._key)
         compute()
         if len(target.attempts) == 1:
             if dirty:
@@ -256,6 +258,15 @@ def test_pre_failure_replays_local_data_without_skipping_lr(ranks, dirty):
 
     target.compute = fail_once
     run_all(ranks, run_one)
+    assert "window=pre" in caplog.text
+    assert ("damaged local state" if dirty else "interrupted backward") in caplog.text
+    # 单步重做后由真实 ManagerServer 转查，旧轮不能读到成功重做的证书。
+    old, current = attempts
+    client = target.manager._client
+    denied = client.get_commit_certificate(old, TIMEOUT)
+    granted = client.get_commit_certificate(current, TIMEOUT)
+    assert denied.vote_closed and denied.certificate is None
+    assert granted.vote_closed and granted.certificate.commit_id == current.commit_id
     run_all(ranks, run_one)
 
     for s in ranks:

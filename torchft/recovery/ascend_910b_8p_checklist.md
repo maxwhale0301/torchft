@@ -20,7 +20,7 @@
 
 ### 取得配套源码并安装
 
-从本仓 `feat/l0-step-recovery` 根目录开始，后续代码块使用同一 Bash 会话。TorchFT 同步协议基线为 `a3f476d`。训练入口在单独的 torchtitan-npu 仓，分支为 `feat/torchft-l0-step-recovery`。已有工作树时可先设置 `TITAN_SRC`。只有离线包时，解压 `torchft-step-recovery-910b-v3.tar.gz` 后将 `TITAN_BUNDLE` 设为其中 `torchtitan-npu.bundle` 的绝对路径。脚本只在目标目录不存在时克隆。v2 包仅支持同步模式，第 6 节需使用成套的 v3 源码或对应分支的弹性版本。
+从本仓 `feat/l0-step-recovery` 根目录开始，后续代码块使用同一 Bash 会话。TorchFT 同步协议基线为 `a3f476d`。训练入口在单独的 torchtitan-npu 仓，分支为 `feat/torchft-l0-step-recovery`。已有工作树时可先设置 `TITAN_SRC`。只有离线包时，解压 `torchft-step-recovery-910b-v4.tar.gz` 后将 `TITAN_BUNDLE` 设为其中 `torchtitan-npu.bundle` 的绝对路径。脚本只在目标目录不存在时克隆。v2 只支持同步，v3 加入可选弹性模式。以下实验使用配套 v4 源码或包含相同修改的两个分支，以覆盖原轮查证隔离、训练状态复位及第 5 节的完整计时。
 
 ```bash
 set -euo pipefail
@@ -50,6 +50,7 @@ python -m pip install 'opentelemetry-api>=1.39.0' 'opentelemetry-sdk>=1.39.0' 'o
 ```bash
 export ASCEND_RT_VISIBLE_DEVICES="${ASCEND_RT_VISIBLE_DEVICES:-0,1,2,3,4,5,6,7}"
 export HCCL_IF_BASE_PORT="${HCCL_IF_BASE_PORT:-61000}"
+export RUST_LOG=info
 export OUT="$(mktemp -d "$PWD/l0-910b-8p-XXXXXXXX")"
 printf '证据目录 %s\n' "$OUT"
 npu-smi info | tee "$OUT/npu-before.log"
@@ -184,6 +185,9 @@ PY
 | 勾选 | 单次实验 | 通过条件 |
 | --- | --- | --- |
 | ☐ | B 授权前失败，分别在 A 已封存输入、A 尚在通信时注入 | 前者 A 无需停卡。后者记录实际打断方式和各 rank 退出时间。任一情形都不能在无证书时写优化器 |
+| ☐ | 只在 B 一个 rank 的取数、EP 交换、前向、反向或 FSDP 梯度 hook 处中断，其余 rank 正常执行 | 逐项核对同组唤醒、各 FSDP 根与专家瞬态复位、重放前缀，以及下一次提交的模型、优化器、调度器、RNG、游标、token 和批次计数。卡在集合通信时另按下一行判定 |
+| ☐ | 上一已提交步异步保存，延迟 staging 或令其失败 | 等待读取结束后才能开始新尝试。staging 失败应退出，不重做新步，不把不完整目录当作恢复起点 |
+| ☐ | 拒票后同一目标步下一次尝试获授权，在记录保留期内用被拒轮原键查证 | 旧键仍返回原拒票，只有新键可查回新证书。记录 run_id、incarnation_id、base_step、attempt_epoch、quorum_id 和 commit_id |
 | ☐ | 分别在 FSDP all-gather、reduce-scatter、跨副本梯度规约、EP dispatch 或 combine 阻塞 | 检测到阻塞，旧轮停止写入。重启未准入时退出。已准入时查 stop、restart、resume、双边新代次和组内探针，验证下一步结果 |
 | ☐ | B 在授权后中断，延迟 B 恢复但保持在预算内 | A 只完成本轮，供源期间分片不变。B 完成回读和全员确认后才能继续，A 无提前的下一步输入或更新 |
 | ☐ | 丢回复且原轮查证未知，或两组均脏、单副本脏、分片坐标错误、传输中断 | 分开验证。无依据时不重投、不猜测回滚、不发布损坏状态，不把失败的接收方用作源 |
@@ -209,7 +213,10 @@ PY
 ## 5. 记录时延和交付证据
 
 - [ ] 单机使用同一单调时钟。按事件关联 T0 故障、T1 检测、T2 故障组退出旧轮、T3 设备就绪、quorum 会合、PG ready、T4 全体恢复确认和 T5 恢复版本之后首次有效提交。真实阻塞用外部事件时间作 T0，记录最慢 rank 及健康侧等待。
+- [ ] 同步探针的逐 rank `recoveries` 记录 `enter_ns`、`pg_start_ns`、`pg_ready_ns` 和 `ack_ns`。参与本地故障处置的 rank 另有 `t1_ns` 至 `t3_ns`。故障组取最早 T1、最晚 T2 和最晚 T3，逐段核对 `detect_ms`、`abort_ms` 和 `device_ms`。无需设备动作时 T3 取 T2，有设备动作时以进入会合近似 T3。健康供源组可以先进入等待。
 - [ ] `recovery_times.json` 中 `wall_ms` 从最早注入到最晚恢复确认，`resume_ms` 到最晚返回的下一次提交。探针含额外回读开销。在健康侧剩余计算不超过故障侧耗时的适用域内，复核 `T4 − T0 ≤ 30 秒`、`T5 − T0 ≤ 30 秒 + 正常单步时间`。验证器只检查事件和顺序，时延目标须另判。
+- [ ] `client_fault_side_ms`、`client_peer_tail_ms` 和 `client_net_estimate_ms` 是单机客户端估计。另从 `run.log` 取同一 Lighthouse 实例的 `L0 rendezvous`，排除引导轮，按 run、incarnation、epoch、quorum、step 分组。核对各 group 的 `server_arrival_ns`，健康组和故障组分别取最大值 H 与 F。健康侧额外等待为 `max(0, H − F) / 1e6` 毫秒，无其他组时取 0。wall 减此差得到诊断用 net。服务端相对时钟不能与客户端 T0 直接相减。缺记录须标明，不得默认健康侧先到。
+- [ ] 第 4 步的 `resume_ms` 可能包含第 5 步的另一次恢复。独立性能测试每次只注入一个故障，按失败、超时、成功分别统计。
 - [ ] 无探针稳态测量使用相同拓扑、模型和数据，记录预热后样本数、单步 p50/p95/max、授权耗时占比、各 rank D2D 字节、耗时和 HBM 峰值。授权增量目标小于 1%。跨副本汇总专家计数改变训练数值基线，另用代表性数据对比原配方与 L0 的收敛。
 - [ ] 保存整个 `OUT` 目录，保留符号链接。附上各卡硬件事件和 CANN/HCCL 日志。对每次注入填一行，未执行的硬件实验填“未测”。
 

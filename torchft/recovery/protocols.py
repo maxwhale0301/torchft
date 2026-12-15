@@ -192,17 +192,31 @@ class TransportRecoveryBackend(Protocol):
     def is_device_recoverable(self) -> bool: ...
 
 
+def check_callback(name: str, callback: object, arity: int) -> None:
+    """回调必须在当前训练线程内执行完毕。异步函数或生成器会在未写入时返回。"""
+    if not callable(callback):
+        raise TypeError(f"missing {name}")
+    for fn in (callback, type(callback).__call__):
+        if (
+            inspect.iscoroutinefunction(fn)
+            or inspect.isasyncgenfunction(fn)
+            or inspect.isgeneratorfunction(fn)
+        ):
+            raise TypeError(f"incompatible {name}: expected a synchronous callback")
+    try:
+        inspect.signature(callback).bind(*([None] * arity))
+    except (ValueError, TypeError) as error:
+        raise TypeError(f"incompatible {name}") from error
+
+
 def check_protocol(implementation: object, protocol: type) -> None:
     if getattr(implementation, "PROTOCOL_VERSION", None) != PROTOCOL_VERSION:
         raise ValueError(f"incompatible {protocol.__name__} protocol version")
     for name, method in vars(protocol).items():
         if name.startswith("_") or not inspect.isfunction(method):
             continue
-        bound = getattr(implementation, name, None)
-        if not callable(bound):
-            raise TypeError(f"missing {protocol.__name__}.{name}")
-        try:
-            args = [None] * (len(inspect.signature(method).parameters) - 1)
-            inspect.signature(bound).bind(*args)
-        except (ValueError, TypeError) as error:
-            raise TypeError(f"incompatible {protocol.__name__}.{name}") from error
+        check_callback(
+            f"{protocol.__name__}.{name}",
+            getattr(implementation, name, None),
+            len(inspect.signature(method).parameters) - 1,
+        )

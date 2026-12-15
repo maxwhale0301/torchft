@@ -706,11 +706,13 @@ class ManagerEx(Manager):
             kind, dirty = FailureKind.OPTIMIZER_PARTIAL, True
         budget = self._budget = RecoveryBudget(monotonic() - started + detection)
         logger.warning(
-            "L0 T1 step=%d epoch=%d kind=%s monotonic_ns=%d",
+            "L0 T1 step=%d epoch=%d kind=%s monotonic_ns=%d error_type=%s",
             ctx.step,
             self._epoch,
             kind.name,
             int(started * 1e9),
+            type(error).__name__,
+            exc_info=error if not isinstance(error, VoteRejected) else None,
         )
         budget.start("execution exit", 2 - (monotonic() - started))
         # 原轮未决不能按 pre 处理。仅在取到确切结果后才允许继续。
@@ -762,10 +764,16 @@ class ManagerEx(Manager):
         )
         self._exited_at = monotonic()
         logger.warning(
-            "L0 T2 plan=%s elapsed_ms=%d monotonic_ns=%d",
+            "L0 T2 plan=%s elapsed_ms=%d monotonic_ns=%d window=%s dirty=%s "
+            "need_device_recovery=%s recoverable=%s can_finish=%s",
             plan_id,
             self._budget.elapsed_ms,
             int(self._exited_at * 1e9),
+            failure.window,
+            status.dirty,
+            status.need_device_recovery,
+            status.recoverable,
+            status.can_finish,
         )
         self.consecutive_failures += 1
         if (
