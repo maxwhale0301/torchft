@@ -4,7 +4,7 @@
 
 `torchft.recovery` 是可选入口，适用于进程仍存活、各组分片相同的同步副本。默认 `synchronous` 固定全体成员。显式选择 `elastic` 后，故障组修复期间允许缩小参与集合。初始副本数可取任意正整数。Lighthouse 的 `min_replicas` 和各 Manager 的 `min_replica_size` 都取初始副本总数。单副本没有外部恢复源。普通 `torchft.Manager` 仍沿用原流程。请从同一份源码构建 Python wheel、PyO3 扩展和 Lighthouse，参见[源码安装](../../README.md#installing-from-source)。每次独立启动使用新的 run ID 或 incarnation ID。Lighthouse 只保存本次进程内的证书，丢失控制面时需要整组重启。
 
-在单机 8 卡上验证训练端时，按[Ascend 910B 实验清单](ascend_910b_8p_checklist.md)运行六种拓扑。清单列出逐步回滚与前滚判据、健康副本的等待位置，以及需要单独注入的 HCCL 和 UCE 场景。
+在单机 8 卡上验证训练端时，先读 [Ascend 910B 实验手册与参考脚本](ascend_910b_validation.md)。手册覆盖同步与弹性训练、HCCL 打断和重建、原位 D2D、真实 UCE、计时、磁盘续训和长跑。逐步回滚与前滚判据可查阅[8 卡实验清单](ascend_910b_8p_checklist.md)。
 
 ## 接入
 
