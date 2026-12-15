@@ -370,33 +370,55 @@ def test_partial_optimizer_write_heals_whole_group_and_retains_local_data(ranks)
 @pytest.mark.parametrize(
     "ranks", [2, (2, 1, 4)], ids=["synchronous", "elastic"], indirect=True
 )
-def test_lost_authorization_reply_finishes_original_update_once(ranks):
-    # 在真实控制面签证后，仅丢失一个组的训练线程收到的回复。
-    for s in ranks[2:]:
+@pytest.mark.parametrize("delayed_group", [0, 1], ids=["healthy_ack", "repair_ack"])
+def test_lost_authorization_reply_finishes_original_update_once(ranks, delayed_group):
+    arrived = Barrier(len(ranks) + 1, timeout=5)
+    release, returned = Event(), Event()
+
+    def train(s):
         client = s.manager._client
 
-        def lost(*args, client=client, **kwargs):
+        def lost(*args, **kwargs):
+            # 真实控制面已经签证，只有组 1 的训练线程没收到回复。
             client.authorize_commit(*args, **kwargs)
             raise TimeoutError("lost reply")
 
-        wrapper = patch.object(s.manager, "_client", wraps=client)
-        proxy = wrapper.start()
-        proxy.authorize_commit.side_effect = lost
-        s.wrapper = wrapper
+        def sync(rank, key, phase, *args, **kwargs):
+            if phase == "RECOVERED" and key.base_step == 1:
+                arrived.wait()
+                if s.group == delayed_group and rank == 1:
+                    assert release.wait(5)
+            return client.sync_group_failure(rank, key, phase, *args, **kwargs)
 
-    def train(s):
-        try:
+        with patch.object(s.manager, "_client", wraps=client) as proxy:
+            if s.group:
+                proxy.authorize_commit.side_effect = lost
+            proxy.sync_group_failure.side_effect = sync
             outcome = run_one(s)
+            s.manager.prepare_next_step()
+            returned.set()
             s.manager.hold_before_step(1)
             return outcome.kind
-        finally:
-            if s.group:
-                s.wrapper.stop()
 
-    assert run_all(ranks, train) == ["COMMITTED"] * 4
+    with ThreadPoolExecutor(max_workers=len(ranks)) as pool:
+        futures = [pool.submit(train, s) for s in ranks]
+        try:
+            arrived.wait()
+            # 双方都已发布。扣住任一组最后一个 rank，另一组也不能返回外层去保存或开步。
+            assert all(s.manager.published_step == 1 for s in ranks)
+            for s in ranks[2:]:
+                plan = s.manager._last_plan
+                assert plan is not None and plan.step_action == "FINISH_LOCAL"
+            assert not returned.wait(0.1)
+            assert all(not s.logs for s in ranks[2:])
+        finally:
+            release.set()
+        assert [f.result() for f in futures] == ["COMMITTED"] * 4
+
     for s in ranks:
         assert s.manager.backend.updates == 1
         assert s.attempts == [0]
+        assert s.logs == [1]
         assert s.manager.current_step() == 1
         assert not s.healed
 
