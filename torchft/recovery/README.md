@@ -4,8 +4,6 @@
 
 `torchft.recovery` 是可选入口，适用于进程仍存活、各组分片相同的同步副本。默认 `synchronous` 固定全体成员。显式选择 `elastic` 后，故障组修复期间允许缩小参与集合。初始副本数可取任意正整数。Lighthouse 的 `min_replicas` 和各 Manager 的 `min_replica_size` 都取初始副本总数。单副本没有外部恢复源。普通 `torchft.Manager` 仍沿用原流程。请从同一份源码构建 Python wheel、PyO3 扩展和 Lighthouse，参见[源码安装](../../README.md#installing-from-source)。每次独立启动使用新的 run ID 或 incarnation ID。Lighthouse 只保存本次进程内的证书，丢失控制面时需要整组重启。
 
-在单机 8 卡上验证训练端时，按[Ascend 910B 实验清单](ascend_910b_8p_checklist.md)运行六种拓扑。清单列出逐步回滚与前滚判据、健康副本的等待位置，以及需要单独注入的 HCCL 和 UCE 场景。
-
 ## 接入
 
 每个 rank 提供[状态适配器与通信后端](protocols.py)。启动时会校验协议版本及方法签名。框架负责实现本地设备和状态操作，TorchFT 负责表决、分诊、选源与下一轮会合。下面的函数假设分布式环境变量和 Lighthouse 已配置，`backend` 与 `pg` 使用同一跨组进程组，`make_adapter` 绑定训练器及其稳定的数据迭代器。
@@ -49,7 +47,7 @@ def train_one(manager, runner, compute_and_seal, apply_update, publish_metrics):
 
 [原轮查证](../../src/recovery.rs)按完整 `StepIdentity` 校验作业、重启代次、基步、尝试代次、quorum 和提交 ID。即使同一目标步已在下一轮成功，旧轮查询仍只能读到自己的原裁决。缺失证据返回未决。仅替换 Python 文件无法更新 Rust 的查询逻辑。
 
-`L0 T1` 记录错误类型和首错时间，`L0 T2` 记录组内退出及聚合结果。保留 Lighthouse 的 info 日志。`L0 rendezvous` 的 `server_arrival_ns` 记录各组请求进入同一服务的相对时刻，在会合返回时打印。可按作业、代次和步号比较两侧到达时间，不能跨服务实例相减或直接与客户端时钟相减。见[单机计时口径](ascend_910b_8p_checklist.md#5-记录时延和交付证据)。
+`L0 T1` 记录错误类型和首错时间，`L0 T2` 记录组内退出及聚合结果。保留 Lighthouse 的 info 日志。`L0 rendezvous` 的 `server_arrival_ns` 记录各组请求进入同一服务的相对时刻，在会合返回时打印。可按作业、代次和步号比较两侧到达时间，不能跨服务实例相减或直接与客户端时钟相减。
 
 [传输层](transport.py) 复用 PGTransport 的分块收包。写入前核对会话、步号、证书、源 rank、代次、分片和别名布局。接收后校验内容，再恢复优化器引用、各组自己的数据位置与 RNG。所有参与者确认后才重新放行。要求目标 storage 可映射，拒绝不兼容的视图与布局。设备上的块校验用于发现传输差错，完整逐值比较仍需单独执行。
 
@@ -72,7 +70,7 @@ L0 把阶段剩余时间传给 [PGTransport](../checkpointing/pg_transport.py)�
 - 训练循环使用 `outcome.committed_step` 更新绝对步号。跨步归队不会重放缺席期间的更新和指标。每次返回后调用 `prepare_next_step()`，包括末步。涉及所有组游标的存盘必须等全员参与。不得持有旧成员表跨步发起 collective。
 - 设备修复、就绪等待、通信重建和传输确认分别计时。就绪请求受 `quorum_timeout` 限制，恢复传输和 ACK 的 10 秒预算包含框架本地追赶。若无源、状态不符、等待超时或进程退出，交由外部重启。恢复期间没有新进程注册或换机调度。
 
-[Lighthouse 成员协商](../../src/recovery/elastic.rs)、[Manager 选源](../../src/manager.rs)和 [Python 重配与恢复](manager_ex.py)共同完成自动归队。8 卡实验及数值判据见[单机清单](ascend_910b_8p_checklist.md)。
+[Lighthouse 成员协商](../../src/recovery/elastic.rs)、[Manager 选源](../../src/manager.rs)和 [Python 重配与恢复](manager_ex.py)共同完成自动归队。
 
 ## 本地验证
 
