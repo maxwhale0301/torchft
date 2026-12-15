@@ -12,7 +12,7 @@ from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import Callable, cast, Generator, Optional, TypeVar, Union
+from typing import Callable, cast, Collection, Generator, Optional, TypeVar, Union
 
 import torch
 from torch.distributed import Work
@@ -230,25 +230,29 @@ class PGTransport(CheckpointTransport[T]):
         try:
             yield pending
         except Exception:
-            # 只为有统一截止时间的恢复通道收尾。仍持有缓冲区，禁止继续写回或覆盖首错。
-            if self._remaining_timeout is not None and pending:
-                unfinished = len(pending)
-                for work in pending:
-                    try:
-                        remaining = self._wait_timeout(timeout)
-                    except Exception:
-                        break
-                    try:
-                        if work.wait(remaining) is not False:
-                            unfinished -= 1
-                    except Exception:
-                        continue
-                if unfinished:
-                    logger.warning(
-                        "checkpoint cleanup could not confirm %d additional works",
-                        unfinished,
-                    )
+            self._cleanup_pending(pending, timeout)
             raise
+
+    def _cleanup_pending(self, pending: Collection[Work], timeout: timedelta) -> None:
+        # 只为有统一截止时间的恢复通道收尾。仍持有缓冲区，禁止继续写回或覆盖首错。
+        if self._remaining_timeout is None:
+            return
+        unfinished = len(pending)
+        for work in pending:
+            try:
+                remaining = self._wait_timeout(timeout)
+            except Exception:
+                break
+            try:
+                if work.wait(remaining) is not False:
+                    unfinished -= 1
+            except Exception:
+                continue
+        if unfinished:
+            logger.warning(
+                "checkpoint cleanup could not confirm %d additional works",
+                unfinished,
+            )
 
     def metadata(self) -> str:
         return "<n/a>"
@@ -421,7 +425,7 @@ class PGTransport(CheckpointTransport[T]):
 
     def _drain_chunk(
         self,
-        pending: deque[Work],
+        works: list[Work],
         chunk: list[tuple],
         bufs: list[torch.Tensor],
         results: list[object],
@@ -429,9 +433,13 @@ class PGTransport(CheckpointTransport[T]):
         live_leaves: dict[KeyPath, object],
         timeout: timedelta,
     ) -> None:
-        # 只等待当前块。队尾保留预取块，当前块等待或复制失败时仍可按原预算收尾。
-        for _ in chunk:
-            self._wait(pending.popleft(), timeout)
+        for attempted, work in enumerate(works, start=1):
+            try:
+                self._wait(work, timeout)
+            except Exception:
+                # 当前块的剩余请求先收尾，随后由外层处理预取块。
+                self._cleanup_pending(works[attempted:], timeout)
+                raise
         for (pos, m, is_dt, spec), t in zip(chunk, bufs, strict=True):
             base = torch.as_strided(
                 t.view(m.dtype),
@@ -494,8 +502,9 @@ class PGTransport(CheckpointTransport[T]):
                     pending.append(self._pg.recv([t], src_rank, tag=3 + seq))
                     seq += 1
                 if prev_chunk:
+                    # 下游可覆盖 _drain_chunk。保持每次只传当前块的 Work 列表。
                     self._drain_chunk(
-                        pending,
+                        [pending.popleft() for _ in prev_chunk],
                         prev_chunk,
                         prev_bufs,
                         results,
@@ -506,7 +515,7 @@ class PGTransport(CheckpointTransport[T]):
                 prev_bufs, prev_chunk = bufs, chunk
             if prev_chunk:
                 self._drain_chunk(
-                    pending,
+                    [pending.popleft() for _ in prev_chunk],
                     prev_chunk,
                     prev_bufs,
                     results,

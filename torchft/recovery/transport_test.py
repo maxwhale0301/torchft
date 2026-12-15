@@ -14,6 +14,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 from torch.distributed.tensor import DTensor, Shard
+from torchft.checkpointing.pg_transport import PGTransport
 from torchft.recovery import DataPosition, RecoveryState, RestartRequiredError
 from torchft.recovery.budget import RecoveryBudget
 from torchft.recovery.protocols import SnapshotMetadata
@@ -245,6 +246,44 @@ def test_submillisecond_recovery_budget_never_becomes_an_unbounded_wait(channel)
         with pytest.raises(TimeoutError, match="deadline exceeded"):
             transport._channel(budget)._wait(work, timedelta(seconds=10))
     work.wait.assert_not_called()
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_chunk_override_receives_only_current_work_list(channel, monkeypatch, shared):
+    transport, _ = channel
+    limit = 1024 * 1024
+    monkeypatch.setenv("TORCHFT_RECV_CHUNK_BYTES", str(limit))
+    source = [torch.full((limit,), k, dtype=torch.uint8) for k in range(3)]
+    seen = []
+
+    class Override(PGTransport):
+        def _drain_chunk(
+            self, works, chunk, bufs, results, paths, live_leaves, timeout
+        ):
+            # 下游覆盖该方法时只等待当前块，且可用原参数名调用父类。
+            assert isinstance(works, list)
+            assert len(works) == len(chunk) == len(bufs) == 1
+            seen.extend(works)
+            super()._drain_chunk(
+                works=works,
+                chunk=chunk,
+                bufs=bufs,
+                results=results,
+                paths=paths,
+                live_leaves=live_leaves,
+                timeout=timeout,
+            )
+
+    transport.send_checkpoint([1], 7, source)
+    receiver = Override(
+        pg=transport._pg,
+        timeout=timedelta(seconds=5),
+        device=CPU,
+        remaining_timeout=RecoveryBudget().timeout if shared else None,
+    )
+    result = receiver.recv_checkpoint(0, "", 7)
+    assert len(seen) == 3 and all(work.wait.call_count == 1 for work in seen)
+    assert all(torch.equal(a, b) for a, b in zip(result, source, strict=True))
 
 
 def test_channel_without_recovery_budget_keeps_original_wait_contract(channel):

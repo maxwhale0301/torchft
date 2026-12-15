@@ -55,6 +55,8 @@ def train_one(manager, runner, compute_and_seal, apply_update, publish_metrics):
 
 L0 把阶段剩余时间传给 [PGTransport](../checkpointing/pg_transport.py)。发送或分块接收在投递、等待、写回时出错，仍持有当前缓冲区，只对已经投递、尚未等待的请求按原截止时间尝试收尾，包括预取块。剩余时间不足 1 毫秒时停止等待。收尾保留首错，不能继续写回，也不能证明设备已经排空。失败方不发 `RECOVERED`，整轮退出。普通通道未传 `remaining_timeout` 时沿用原等待行为。
 
+下游已覆盖的 `_drain_chunk(works, ...)` 仍只收到当前块的 `list[Work]`，可用 `works=` 转发给父类。预取请求由外层持有，不要求旧适配器识别下一块的请求。
+
 ## 允许健康组继续训练
 
 在上例的每个 `ManagerEx` 上增加 `recovery_mode="elastic", elastic_min_replicas=1, final_step=100`。将 100 换为作业最后一个提交的绝对步号。最少参与组数取 1 到初始副本数之间的整数，默认 1。各组仍需全员启动，使用相同的模式、下限和末步。弹性模式要求原生扩展的 `ELASTIC_RECOVERY_PROTOCOL_VERSION == 1` 和配套 Lighthouse。默认模式沿用原握手和适配器接口。混用模式或成员配置不一致会拒绝启动。
