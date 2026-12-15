@@ -281,6 +281,59 @@ def test_pre_failure_replays_local_data_without_skipping_lr(ranks, dirty, caplog
         assert s.storage[[0, -1]].tolist() == [s.group + 10] * 2
 
 
+def test_partial_live_copy_cannot_ack_or_resume(ranks, monkeypatch):
+    # Gloo 实际传两块参数及一块动量。第二块写入失败时第三块已经投递。
+    limit = 1024 * 1024
+    monkeypatch.setenv("TORCHFT_RECV_CHUNK_BYTES", str(limit))
+    target = ranks[-1]
+    for s in ranks:
+        if s.rank == target.rank:
+            s.weight = torch.ones(limit // 2, dtype=torch.float32)
+    compute = target.compute
+    transport = target.manager._transport
+    channel = transport._channel
+    failed = Event()
+
+    def dirty():
+        compute()
+        target.weight.fill_(111)
+        target.moment.fill_(222)
+        raise DirtyStateError("dirty before authorization")
+
+    def fail_copy(source):
+        failed.set()
+        raise RuntimeError("second live copy failed")
+
+    def receive(budget, live=None):
+        if live is not None:
+            assert len(live) == 3
+            monkeypatch.setattr(live[1], "copy_", fail_copy)
+        return channel(budget, live)
+
+    def train(s):
+        with pytest.raises(RestartRequiredError):
+            run_one(s)
+
+    target.compute = dirty
+    with (
+        patch.object(transport, "_channel", side_effect=receive),
+        patch.object(target.manager, "_client", wraps=target.manager._client) as client,
+    ):
+        run_all(ranks, train)
+        assert failed.is_set()
+        assert all(
+            call.args[2] != "RECOVERED"
+            for call in client.sync_group_failure.call_args_list
+        )
+    first, second = target.weight.chunk(2)
+    assert (first == 1).all() and (second == 111).all()
+    assert (target.moment == 222).all() and not target.healed
+    for s in ranks:
+        assert s.manager.published_step is None
+        assert s.manager.current_step() == s.manager.backend.updates == 0
+        assert s.attempts == [0] and not s.logs
+
+
 def test_replica_names_sort_in_numeric_rank_order():
     from torchft.recovery.manager_ex import _replica_name
 

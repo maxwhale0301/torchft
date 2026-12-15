@@ -9,7 +9,7 @@
 from collections import deque
 from dataclasses import replace
 from datetime import timedelta
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
@@ -167,3 +167,93 @@ def test_deadline_is_recomputed_before_each_wait_and_false_is_failure(channel):
     assert timedelta() < work.wait.call_args.args[0] <= timedelta(seconds=1)
     with pytest.raises(RestartRequiredError, match="transfer"):
         budget.start("transfer", 0)
+
+
+@pytest.mark.parametrize("failure", ["post", "wait", "copy", "expired"])
+def test_recovery_drains_posted_chunks_within_original_budget(
+    channel, monkeypatch, failure
+):
+    transport, _ = channel
+    limit = 1024 * 1024
+    monkeypatch.setenv("TORCHFT_RECV_CHUNK_BYTES", str(limit))
+    # 每块两个张量。第一块失败时只允许收尾已投递的工作，不得写入下一块或下发第三块。
+    source = [torch.ones(limit // 2, dtype=torch.uint8) for _ in range(6)]
+    target = [torch.zeros_like(tensor) for tensor in source]
+    transport._channel(RecoveryBudget()).send_checkpoint([1], 7, source)
+    recv = transport._pg.recv.side_effect
+    now = [0.0]
+    posted, waited = [], []
+
+    def post(tensors, rank, tag):
+        if failure == "post" and tag == 6:
+            raise RuntimeError("first post error")
+        work = recv(tensors, rank, tag)
+        if tag < 3:
+            return work
+        posted.append(tag)
+
+        def wait(timeout):
+            waited.append((tag, timeout))
+            now[0] += 0.125
+            if tag == 3 and failure in ("wait", "expired"):
+                if failure == "expired":
+                    now[0] = 1.0
+                raise RuntimeError("first wait error")
+            if tag == 5:
+                raise RuntimeError("secondary error during cleanup")
+            return True
+
+        work.wait.side_effect = wait
+        return work
+
+    transport._pg.recv.side_effect = post
+    if failure == "copy":
+        monkeypatch.setattr(
+            target[0], "copy_", MagicMock(side_effect=RuntimeError("first copy error"))
+        )
+    with patch("torchft.recovery.budget.monotonic", side_effect=lambda: now[0]):
+        budget = RecoveryBudget()
+        budget.start("transfer", 1)
+        with pytest.raises(RuntimeError, match="first .* error"):
+            transport._channel(budget, target).recv_checkpoint(0, "", 7)
+    assert posted == ([3, 4, 5] if failure == "post" else [3, 4, 5, 6])
+    expected = [3] if failure == "expired" else posted
+    assert waited == [
+        (tag, timedelta(seconds=1 - index * 0.125))
+        for index, tag in enumerate(expected)
+    ]
+    assert all(not tensor.any() for tensor in target)
+
+
+def test_recovery_send_preserves_first_error_and_drains_batch(channel):
+    transport, _ = channel
+    works = [MagicMock() for _ in range(3)]
+    transport._pg.send.side_effect = works
+    works[0].wait.return_value = False
+    works[1].wait.side_effect = RuntimeError("secondary error")
+    with pytest.raises(TimeoutError, match="did not complete"):
+        transport._channel(RecoveryBudget()).send_checkpoint([1], 7, [torch.ones(1)])
+    assert [work.wait.call_count for work in works] == [1, 1, 1]
+
+
+def test_submillisecond_recovery_budget_never_becomes_an_unbounded_wait(channel):
+    transport, _ = channel
+    work = MagicMock()
+    with patch("torchft.recovery.budget.monotonic", return_value=0.0):
+        budget = RecoveryBudget()
+        budget.start("transfer", 0.0005)
+        with pytest.raises(TimeoutError, match="deadline exceeded"):
+            transport._channel(budget)._wait(work, timedelta(seconds=10))
+    work.wait.assert_not_called()
+
+
+def test_channel_without_recovery_budget_keeps_original_wait_contract(channel):
+    transport, _ = channel
+    works = [MagicMock() for _ in range(3)]
+    transport._pg.send.side_effect = works
+    works[0].wait.side_effect = RuntimeError("first error")
+    # 没有 L0 剩余预算时保留调用者显式传入的零超时，失败后不能追加等待。
+    with pytest.raises(RuntimeError, match="first error"):
+        transport.send_checkpoint([1], 7, [torch.ones(1)], timedelta(0))
+    works[0].wait.assert_called_once_with(timedelta(0))
+    assert all(not work.wait.called for work in works[1:])

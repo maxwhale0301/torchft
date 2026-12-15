@@ -8,6 +8,7 @@ import logging
 import os
 import pickle
 import time
+from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import timedelta
@@ -188,6 +189,7 @@ class PGTransport(CheckpointTransport[T]):
             device. The default is to offload them to CPU so the peak GPU
             footprint stays bounded by roughly two chunks.
         remaining_timeout: optional shared budget, checked before each wait.
+            It also bounds cleanup of pending sends and chunked receives.
     """
 
     def __init__(
@@ -210,11 +212,43 @@ class PGTransport(CheckpointTransport[T]):
         self._gpu_resident_recv = gpu_resident_recv
         self._remaining_timeout = remaining_timeout
 
-    def _wait(self, work: Work, timeout: timedelta) -> None:
+    def _wait_timeout(self, timeout: timedelta) -> timedelta:
         if self._remaining_timeout is not None:
             timeout = min(timeout, self._remaining_timeout())
-        if work.wait(timeout) is False:
+            # Work 的原生超时按毫秒计。不能把即将耗尽的共享预算截为默认等待值 0。
+            if timeout < timedelta(milliseconds=1):
+                raise TimeoutError("checkpoint transfer deadline exceeded")
+        return timeout
+
+    def _wait(self, work: Work, timeout: timedelta) -> None:
+        if work.wait(self._wait_timeout(timeout)) is False:
             raise TimeoutError("checkpoint transfer did not complete")
+
+    @contextmanager
+    def _pending_works(self, timeout: timedelta) -> Generator[deque[Work], None, None]:
+        pending: deque[Work] = deque()
+        try:
+            yield pending
+        except Exception:
+            # 只为有统一截止时间的恢复通道收尾。仍持有缓冲区，禁止继续写回或覆盖首错。
+            if self._remaining_timeout is not None and pending:
+                unfinished = len(pending)
+                for work in pending:
+                    try:
+                        remaining = self._wait_timeout(timeout)
+                    except Exception:
+                        break
+                    try:
+                        if work.wait(remaining) is not False:
+                            unfinished -= 1
+                    except Exception:
+                        continue
+                if unfinished:
+                    logger.warning(
+                        "checkpoint cleanup could not confirm %d additional works",
+                        unfinished,
+                    )
+            raise
 
     def metadata(self) -> str:
         return "<n/a>"
@@ -247,32 +281,29 @@ class PGTransport(CheckpointTransport[T]):
         with _timeit("preparing state_dict"):
             meta, tensors = _prepare_state_dict(state_dict, step, device=self._device)
 
-        work = []
-
-        with _timeit("send pickle"):
-            buf = pickle.dumps(meta)
-            len_t = torch.tensor([len(buf)], dtype=torch.int64, device=self._device)
-            buf_t = torch.frombuffer(buf, dtype=torch.uint8).to(self._device)
-            for dst_rank in dst_ranks:
-                work.append(self._pg.send([len_t], dst_rank, tag=1))
-                work.append(self._pg.send([buf_t], dst_rank, tag=2))
-
-        with _timeit("send tensors"):
-            for i, t in enumerate(tensors):
-                original_device = t.device
-                t = t.to(self._device)
+        with self._pending_works(wait_timeout) as pending:
+            with _timeit("send pickle"):
+                buf = pickle.dumps(meta)
+                len_t = torch.tensor([len(buf)], dtype=torch.int64, device=self._device)
+                buf_t = torch.frombuffer(buf, dtype=torch.uint8).to(self._device)
                 for dst_rank in dst_ranks:
-                    work.append(self._pg.send([t], dst_rank, tag=3 + i))
+                    pending.append(self._pg.send([len_t], dst_rank, tag=1))
+                    pending.append(self._pg.send([buf_t], dst_rank, tag=2))
 
-                # if we did a copy we should wait for the work to complete so we
-                # can free the memory to avoid OOMs
-                if original_device == torch.device("cpu"):
-                    for w in work:
-                        self._wait(w, wait_timeout)
-                    work = []
+            with _timeit("send tensors"):
+                for i, t in enumerate(tensors):
+                    original_device = t.device
+                    t = t.to(self._device)
+                    for dst_rank in dst_ranks:
+                        pending.append(self._pg.send([t], dst_rank, tag=3 + i))
 
-            for w in work:
-                self._wait(w, wait_timeout)
+                    # CPU 源会生成临时设备副本，结束本次发送后才能释放。
+                    if original_device == torch.device("cpu"):
+                        while pending:
+                            self._wait(pending.popleft(), wait_timeout)
+
+                while pending:
+                    self._wait(pending.popleft(), wait_timeout)
 
     @staticmethod
     def _validate_live_leaves(
@@ -390,7 +421,7 @@ class PGTransport(CheckpointTransport[T]):
 
     def _drain_chunk(
         self,
-        works: list[Work],
+        pending: deque[Work],
         chunk: list[tuple],
         bufs: list[torch.Tensor],
         results: list[object],
@@ -398,8 +429,9 @@ class PGTransport(CheckpointTransport[T]):
         live_leaves: dict[KeyPath, object],
         timeout: timedelta,
     ) -> None:
-        for w in works:
-            self._wait(w, timeout)
+        # 只等待当前块。队尾保留预取块，当前块等待或复制失败时仍可按原预算收尾。
+        for _ in chunk:
+            self._wait(pending.popleft(), timeout)
         for (pos, m, is_dt, spec), t in zip(chunk, bufs, strict=True):
             base = torch.as_strided(
                 t.view(m.dtype),
@@ -450,21 +482,31 @@ class PGTransport(CheckpointTransport[T]):
         if cur:
             chunks.append(cur)
 
-        prev_works: list[Work] = []
         prev_bufs: list[torch.Tensor] = []
         prev_chunk: list[tuple] = []
         seq = 0
-        for chunk in chunks:
-            bufs: list[torch.Tensor] = []
-            works: list[Work] = []
-            for _, m, _, _ in chunk:
-                t = torch.empty(m.nbytes, dtype=torch.uint8, device=self._device)
-                bufs.append(t)
-                works.append(self._pg.recv([t], src_rank, tag=3 + seq))
-                seq += 1
-            if prev_works:
+        with self._pending_works(timeout) as pending:
+            for chunk in chunks:
+                bufs: list[torch.Tensor] = []
+                for _, m, _, _ in chunk:
+                    t = torch.empty(m.nbytes, dtype=torch.uint8, device=self._device)
+                    bufs.append(t)
+                    pending.append(self._pg.recv([t], src_rank, tag=3 + seq))
+                    seq += 1
+                if prev_chunk:
+                    self._drain_chunk(
+                        pending,
+                        prev_chunk,
+                        prev_bufs,
+                        results,
+                        meta.paths,
+                        live_leaves,
+                        timeout,
+                    )
+                prev_bufs, prev_chunk = bufs, chunk
+            if prev_chunk:
                 self._drain_chunk(
-                    prev_works,
+                    pending,
                     prev_chunk,
                     prev_bufs,
                     results,
@@ -472,17 +514,6 @@ class PGTransport(CheckpointTransport[T]):
                     live_leaves,
                     timeout,
                 )
-            prev_works, prev_bufs, prev_chunk = works, bufs, chunk
-        if prev_works:
-            self._drain_chunk(
-                prev_works,
-                prev_chunk,
-                prev_bufs,
-                results,
-                meta.paths,
-                live_leaves,
-                timeout,
-            )
 
         return tree_unflatten(results, meta.treespec)
 
