@@ -75,7 +75,17 @@ def test_chunk_boundaries_keep_flat_storage_neighbours_and_aliases(
     transport.send_state([1], META, state(source[2:-2]), budget)
     # 2 个整块、尾部 7 字节及一个 2 元素 float32 动量，别名不重复发送。
     assert [v.numel() for tag, v in packets if tag >= 3] == [limit, limit, 7, 8]
-    result = transport.receive_state(0, META, target_state, budget)
+    with patch.object(
+        transport, "_channel", wraps=transport._channel
+    ) as channel_factory:
+        result = transport.receive_state(0, META, target_state, budget)
+    # 写回必须落在原分配的 storage 上。只比较 data_ptr 不能发现分片另建的存储标记。
+    _, live = channel_factory.call_args.args
+    assert len(live) == 4
+    for i, chunk in enumerate(live[:3]):
+        assert chunk.untyped_storage() is target.untyped_storage()
+        assert chunk.storage_offset() == 2 + i * limit
+        assert chunk.numel() == (limit if i < 2 else 7)
     assert not packets
     assert (
         result.model["weight"] is target_state.model["weight"] is result.model["alias"]

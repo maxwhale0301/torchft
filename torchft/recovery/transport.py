@@ -27,7 +27,9 @@ from .protocols import RecoveryState, SnapshotMetadata
 logger = logging.getLogger(__name__)
 
 
-def _shards(state: RecoveryState, device: torch.device) -> tuple:
+def _shards(
+    state: RecoveryState, device: torch.device, *, for_receive: bool = False
+) -> tuple:
     """仅传连续而互不重叠的视图。完全相同的别名共用同一份载荷。"""
     items, spec = tree_flatten_with_path(state)
     layout: list[tuple] = []
@@ -94,16 +96,21 @@ def _shards(state: RecoveryState, device: torch.device) -> tuple:
         if start < 0 or stop > storage.nbytes():
             raise ValueError(f"out-of-bounds recovery shard {path}")
         seen.add((start, stop))
-        # 上游按整个 storage 发送。为每个区间构造精确的零拷贝字节视图，
-        # 避免相邻参数被一并传输。大张量也必须服从分块上限。
         for offset in range(start, stop, limit):
             end = min(stop, offset + limit)
-            region = (
-                storage
-                if offset == 0 and end == storage.nbytes()
-                else storage[offset:end]
-            )
-            view = torch.empty(0, dtype=torch.uint8, device=local.device).set_(region)
+            view = torch.empty(0, dtype=torch.uint8, device=local.device)
+            if for_receive:
+                # 接收端用 copy_ 写回。切片 storage 会另建分配标记，原存储仍可能是 unsafe。
+                # 用字节偏移保留原存储，完整覆盖仍由 UCE 后端独立检查。
+                view.set_(storage, offset, (end - offset,), (1,))
+            else:
+                # 发送端按整个 storage 发包，每块只暴露本区间，避免带上相邻参数。
+                region = (
+                    storage
+                    if offset == 0 and end == storage.nbytes()
+                    else storage[offset:end]
+                )
+                view.set_(region)
             if (
                 view.data_ptr() != storage.data_ptr() + offset
                 or view.nbytes != end - offset
@@ -206,7 +213,7 @@ class RecoveryTransport(PGTransport[Any]):
         budget: RecoveryBudget,
     ) -> RecoveryState:
         step = expected.committed_step
-        layout, _, views = _shards(target, self._device)
+        layout, _, views = _shards(target, self._device, for_receive=True)
         header, checksum = self._channel(budget).recv_checkpoint(source, "", step)
         if hashlib.sha256(header).digest() != checksum:
             raise ValueError("recovery manifest checksum mismatch")
